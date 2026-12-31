@@ -118,10 +118,11 @@ __name__ = "Локальные подарки и Деньги (GRAM)"
 __description__ = (
     "Позволяет отправлять локальные обычные, NFT подарки, Telegram Premium и переводы GRAM (Деньги) в любых чатах: "
     "подарки и переводы отображаются локально, не требуют звёзд/Fragment/блокчейна. "
-    "Поддерживает интерактивную карточку Денег (GRAM) в профиле и точный визуальный баланс звёзд и GRAM."
+    "Полная интеграция GRAM: синхронизация баланса везде (Настройки, Профиль, 3D Карточка, Кошелёк), "
+    "кастомизация карточки и держателя, перехват переводов через скрепку 📎 и экран Кошелька."
 )
 __author__ = "@ka1zen_official"
-__version__ = "1.9.0"
+__version__ = "2.0.0"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=13.0.0"
 __sdk_version__ = ">=1.4.0"
@@ -199,6 +200,67 @@ class LocalGiftsPlugin(BasePlugin):
         if messages_controller_cls:
             self.safe_hook_methods(messages_controller_cls, "getUserFull", after=self.after_get_user_full)
             self.log("Hook on MessagesController.getUserFull registered")
+
+        # 5. Хуки GramWallet для полной синхронизации кошелька, баланса и переводов
+        gram_wallet_cls = find_class("org.telegram.ui.Wallet.GramWallet")
+        if gram_wallet_cls:
+            self.safe_hook_methods(gram_wallet_cls, "getBalance", before=self.before_gram_wallet_get_balance)
+            self.safe_hook_methods(gram_wallet_cls, "getAddress", before=self.before_gram_wallet_get_address)
+            self.safe_hook_methods(gram_wallet_cls, "isReady", before=self.before_gram_wallet_is_ready)
+            self.safe_hook_methods(gram_wallet_cls, "canSend", before=self.before_gram_wallet_can_send)
+            self.safe_hook_methods(gram_wallet_cls, "cantAccessWallet", before=self.before_gram_wallet_cant_access)
+            self.safe_hook_methods(gram_wallet_cls, "formatGrams", before=self.before_gram_wallet_format_grams)
+            self.safe_hook_methods(gram_wallet_cls, "formatCurrency", before=self.before_gram_wallet_format_currency)
+            self.safe_hook_methods(gram_wallet_cls, "makeSureSecretPhraseBackedUpLocally", before=self.before_gram_wallet_make_sure_secret_phrase)
+            self.safe_hook_methods(gram_wallet_cls, "resolveWallet", before=self.before_gram_wallet_resolve_wallet)
+            self.safe_hook_methods(gram_wallet_cls, "emulateSend", before=self.before_gram_wallet_emulate_send)
+            self.safe_hook_methods(gram_wallet_cls, "send", before=self.before_gram_wallet_send)
+            self.log("Hooks on GramWallet registered")
+
+        # 6. Хуки WalletCardComponent (кастомизация 3D карточки, имя держателя)
+        wallet_card_component_cls = find_class("org.telegram.ui.Wallet.WalletCardComponent")
+        if wallet_card_component_cls:
+            self.safe_hook_methods(wallet_card_component_cls, "setCardHolder", before=self.before_card_set_holder)
+            self.safe_hook_methods(wallet_card_component_cls, "setProfileCard", after=self.after_card_set_profile_card)
+            self.log("Hooks on WalletCardComponent registered")
+
+        # 7. Хук ConfigBoolean для включения вкладки 'Деньги' в меню вложений чата (скрепка 📎)
+        config_boolean_cls = find_class("org.telegram.messenger.AppGlobalConfig$ConfigBoolean")
+        if config_boolean_cls:
+            self.safe_hook_methods(config_boolean_cls, "get", after=self.after_config_boolean_get)
+            self.log("Hook on ConfigBoolean.get registered")
+
+        # Включение walletAvailable для всех аккаунтов
+        def _enable_wallet_available():
+            try:
+                from org.telegram.messenger import MessagesController
+                for acc in range(4):
+                    try:
+                        mc = MessagesController.getInstance(acc)
+                        if mc and hasattr(mc, "config") and hasattr(mc.config, "walletAvailable"):
+                            cfg_bool = mc.config.walletAvailable
+                            f = cfg_bool.getClass().getDeclaredField("handler")
+                            f.setAccessible(True)
+                            handler = f.get(cfg_bool)
+                            vf = handler.getClass().getDeclaredField("value")
+                            vf.setAccessible(True)
+                            vf.setBoolean(handler, True)
+                    except Exception:
+                        pass
+            except Exception as e:
+                self.log(f"Enable walletAvailable error: {e}")
+
+        safe_run_on_ui_thread(_enable_wallet_available)
+
+        # Синхронизация данных кошелька GRAM
+        def _sync_initial_wallet():
+            try:
+                account = get_selected_account()
+                self.notify_wallet_updated(account)
+            except Exception as e:
+                self.log(f"Sync initial wallet error: {e}")
+
+        safe_run_on_ui_thread(_sync_initial_wallet, 200)
 
         # Применение начального кастомного баланса звёзд
         def _apply_initial_stars():
@@ -325,30 +387,48 @@ class LocalGiftsPlugin(BasePlugin):
                 subtext="Уменьшать баланс звёзд на точную стоимость отправленного подарка",
             ),
             Divider(),
-            Header("Деньги / Кошелёк GRAM (Новая фича)"),
+            Header("Деньги / Кошелёк GRAM"),
             Switch(
                 key="enable_wallet_card",
-                text="Карточка Денег (GRAM) в профиле",
+                text="Включить GRAM (Деньги)",
                 default=True,
-                subtext="Отображать баланс и интерактивную карточку Денег/GRAM в вашем профиле",
+                subtext="Отображение карточки в профиле, баланса в Настройках и экрана Кошелька",
             ),
             Input(
                 key="custom_gram_balance",
                 text="Кастомный баланс GRAM",
                 default="0.498",
-                subtext="Отображаемый баланс GRAM в профиле и на карточке (например: 0.498 или 1000)",
+                subtext="Баланс GRAM (отображается в Настройках, Профиле, Карточке и Кошельке)",
             ),
             Input(
                 key="custom_wallet_address",
                 text="Адрес кошелька GRAM",
                 default="UQCU-XOSZABACNVY2SQ9HBM1UURLUG2ZAPSMDNWB7CYABS2H",
-                subtext="Блокчейн-адрес TON/GRAM, отображаемый на карточке в профиле и при переводах",
+                subtext="TON/GRAM адрес для карточки, QR-кода и переводов",
+            ),
+            Input(
+                key="custom_card_holder",
+                text="Имя держателя на карточке",
+                default="",
+                subtext="Оставьте пустым, чтобы использовать имя в Telegram (например KA1ZEN 07:12)",
+            ),
+            Input(
+                key="custom_usd_rate",
+                text="Курс 1 GRAM в USD ($)",
+                default="0.7028",
+                subtext="Курс для пересчёта баланса в доллары ($0.35 при 0.498 GRAM)",
+            ),
+            Switch(
+                key="enable_wallet_transfers",
+                text="Перехват переводов GRAM",
+                default=True,
+                subtext="Отправка через скрепку 📎, экран Кошелька и команду .gram",
             ),
             Switch(
                 key="deduct_visual_gram",
                 text="Списывать визуальные GRAM",
                 default=True,
-                subtext="Уменьшать баланс GRAM при отправке перевода через .gram или меню",
+                subtext="Уменьшать баланс GRAM при отправке перевода",
             ),
             Divider(),
             Header("Параметры подарка"),
@@ -439,14 +519,11 @@ class LocalGiftsPlugin(BasePlugin):
     # --- Баланс GRAM (Деньги) ---
 
     def _get_custom_gram_balance(self) -> float:
-        if self._gram_cache_valid:
-            return self._cached_custom_gram
         try:
-            val = str(self.get_setting("custom_gram_balance", "0.498")).strip()
+            val = str(self.get_setting("custom_gram_balance", "0.498")).strip().replace(",", ".")
             self._cached_custom_gram = max(0.0, float(val))
         except Exception:
             self._cached_custom_gram = 0.498
-        self._gram_cache_valid = True
         return self._cached_custom_gram
 
     def _deduct_custom_gram(self, amount: float) -> float:
@@ -458,10 +535,14 @@ class LocalGiftsPlugin(BasePlugin):
             return 0.0
 
         new_balance = max(0.0, current - amount)
+        new_balance = round(new_balance, 9)
         self._cached_custom_gram = new_balance
-        self._gram_cache_valid = True
         self.set_setting("custom_gram_balance", f"{new_balance:g}")
         self.log(f"Deducted {amount:g} visual GRAM. New balance: {new_balance:g}")
+        try:
+            self.notify_wallet_updated(get_selected_account())
+        except Exception:
+            pass
         return new_balance
 
     # --- Определение цены подарка ---
@@ -1163,6 +1244,344 @@ class LocalGiftsPlugin(BasePlugin):
         except Exception as e:
             self.log(f"Error in after_get_user_full: {e}")
 
+    # --- Хуки GramWallet и Кошелька (Деньги) ---
+
+    def before_gram_wallet_get_balance(self, param):
+        if not self.get_setting("enable_wallet_card", True):
+            return
+        try:
+            from java.lang import Long as JavaLong
+            gram = self._get_custom_gram_balance()
+            nanos = int(round(gram * 1_000_000_000))
+            param.setResult(JavaLong(nanos))
+        except Exception as e:
+            self.log(f"Error in before_gram_wallet_get_balance: {e}")
+
+    def before_gram_wallet_get_address(self, param):
+        if not self.get_setting("enable_wallet_card", True):
+            return
+        try:
+            from java.lang import String as JavaString
+            addr = str(self.get_setting("custom_wallet_address", "UQCU-XOSZABACNVY2SQ9HBM1UURLUG2ZAPSMDNWB7CYABS2H")).strip()
+            if addr:
+                param.setResult(JavaString(addr))
+        except Exception as e:
+            self.log(f"Error in before_gram_wallet_get_address: {e}")
+
+    def before_gram_wallet_is_ready(self, param):
+        if not self.get_setting("enable_wallet_card", True):
+            return
+        try:
+            from java.lang import Boolean as JavaBoolean
+            param.setResult(JavaBoolean(True))
+        except Exception:
+            pass
+
+    def before_gram_wallet_can_send(self, param):
+        if not self.get_setting("enable_wallet_card", True):
+            return
+        try:
+            from java.lang import Boolean as JavaBoolean
+            param.setResult(JavaBoolean(True))
+        except Exception:
+            pass
+
+    def before_gram_wallet_cant_access(self, param):
+        if not self.get_setting("enable_wallet_card", True):
+            return
+        try:
+            from java.lang import Boolean as JavaBoolean
+            param.setResult(JavaBoolean(False))
+        except Exception:
+            pass
+
+    def before_gram_wallet_format_grams(self, param):
+        if not self.get_setting("enable_wallet_card", True):
+            return
+        try:
+            args = param.args
+            if args and len(args) > 0:
+                amount = int(args[0])
+                manyZeros = bool(args[1]) if len(args) > 1 else False
+                from org.telegram.ui.Wallet import GramWallet
+                from java.lang import String as JavaString
+                # Используем formatGramsBalance, чтобы 0.498 не округлялось до 0.5 в Настройках
+                res = GramWallet.formatGramsBalance(amount, manyZeros)
+                param.setResult(JavaString(str(res)))
+        except Exception as e:
+            self.log(f"Error in before_gram_wallet_format_grams: {e}")
+
+    def before_gram_wallet_format_currency(self, param):
+        if not self.get_setting("enable_wallet_card", True):
+            return
+        try:
+            args = param.args
+            if args and len(args) > 0:
+                amount = int(args[0])
+                rate_str = str(self.get_setting("custom_usd_rate", "0.7028")).strip().replace(",", ".")
+                try:
+                    rate = float(rate_str)
+                except ValueError:
+                    rate = 0.7028
+                grams = amount / 1_000_000_000.0
+                usd = grams * rate
+                from java.lang import String as JavaString
+                param.setResult(JavaString(f"${usd:,.2f}"))
+        except Exception as e:
+            self.log(f"Error in before_gram_wallet_format_currency: {e}")
+
+    def before_gram_wallet_make_sure_secret_phrase(self, param):
+        if not self.get_setting("enable_wallet_card", True):
+            return
+        try:
+            args = param.args
+            cb = None
+            if args and len(args) > 0:
+                cb = args[-1]
+            if cb is not None and hasattr(cb, "run"):
+                cb.run(None)
+            param.setResult(None)
+        except Exception as e:
+            self.log(f"Error in before_gram_wallet_make_sure_secret_phrase: {e}")
+
+    def before_gram_wallet_resolve_wallet(self, param):
+        if not self.get_setting("enable_wallet_card", True):
+            return
+        try:
+            args = param.args
+            if not args or len(args) < 2:
+                return
+            first_arg = args[0]
+            cb = args[-1]
+            if cb is None or not hasattr(cb, "run"):
+                return
+
+            from org.telegram.tgnet.tl import TL_wallet
+            from org.telegram.tgnet import TLRPC
+            import hashlib
+
+            resolved = TL_wallet.walletUserAddress()
+            if isinstance(first_arg, TLRPC.User):
+                user = first_arg
+                resolved.user_id = user.id
+                seed = f"user_{user.id}"
+                addr_hash = hashlib.sha256(seed.encode()).hexdigest().upper()
+                resolved.address = "UQ" + addr_hash[:46]
+            elif isinstance(first_arg, str):
+                resolved.user_id = 0
+                resolved.address = first_arg
+            else:
+                return
+
+            resolved.public_key = bytes(32)
+            cb.run(resolved, None)
+            param.setResult(None)
+        except Exception as e:
+            self.log(f"Error in before_gram_wallet_resolve_wallet: {e}")
+
+    def before_gram_wallet_emulate_send(self, param):
+        if not self.get_setting("enable_wallet_card", True):
+            return
+        try:
+            args = param.args
+            cb = args[-1] if args and len(args) > 0 else None
+            if cb is not None and hasattr(cb, "run"):
+                from org.telegram.tgnet.tl import TL_wallet
+                tx = TL_wallet.walletTransaction()
+                tx.fee = 2_000_000 # ~0.002 GRAM
+                if len(args) > 1 and isinstance(args[1], (int, float)):
+                    tx.amount = int(args[1])
+                cb.run(tx, None)
+
+            from java.lang import Runnable
+            class DummyCancel(Runnable):
+                def run(self):
+                    pass
+            param.setResult(DummyCancel())
+        except Exception as e:
+            self.log(f"Error in before_gram_wallet_emulate_send: {e}")
+
+    def before_gram_wallet_send(self, param):
+        if not self.get_setting("enable_wallet_transfers", True):
+            return
+
+        try:
+            args = param.args
+            if not args or len(args) == 0:
+                return
+
+            user = None
+            address = ""
+            amount = 0
+            comment = None
+            when_sent = None
+            when_queued = None
+
+            for arg in args:
+                if arg is None:
+                    continue
+                full_name = str(arg.getClass().getName()) if hasattr(arg, "getClass") else ""
+                if "User" in full_name:
+                    user = arg
+                elif isinstance(arg, int):
+                    if arg > 0 and amount == 0:
+                        amount = arg
+                elif isinstance(arg, str):
+                    if len(arg) > 30 and ("UQ" in arg or "EQ" in arg or "-" in arg):
+                        address = arg
+                    elif comment is None:
+                        comment = arg
+                elif "Callback" in full_name or hasattr(arg, "run"):
+                    if when_sent is None:
+                        when_sent = arg
+                    elif when_queued is None:
+                        when_queued = arg
+
+            if len(args) >= 8:
+                when_sent = args[-2]
+                when_queued = args[-1]
+            elif len(args) >= 4 and when_sent is None:
+                when_sent = args[-1]
+
+            if not address:
+                address = str(self.get_setting("custom_wallet_address", "UQCU-XOSZABACNVY2SQ9HBM1UURLUG2ZAPSMDNWB7CYABS2H")).strip()
+
+            account = get_selected_account()
+            grams_float = amount / 1_000_000_000.0
+
+            if self.get_setting("deduct_visual_gram", True) and amount > 0:
+                self._deduct_custom_gram(grams_float)
+
+            from org.telegram.tgnet.tl import TL_wallet
+            from org.telegram.ui.Wallet import GramWallet
+            from java.lang import System
+
+            tx = TL_wallet.walletTransaction()
+            tx.id = f"local_tx_{System.currentTimeMillis()}"
+            tx.incoming = False
+            tx.pending = False
+            tx.comment = comment if comment else None
+            tx.date = int(System.currentTimeMillis() / 1000)
+            tx.amount = amount
+            tx.peer = GramWallet.createRecipientPeer(user, address, None)
+
+            try:
+                wallet = GramWallet.getInstance(account)
+                tx_list = wallet.getTransactions()
+                if tx_list is not None:
+                    tx_list.allTransactions.add(0, tx)
+                    tx_list.transactions.add(0, tx)
+                    tx_list.updatedTransactions()
+                    tx_list.notifyUpdate()
+            except Exception as e:
+                self.log(f"Error updating tx_list in before_gram_wallet_send: {e}")
+
+            if when_queued is not None and hasattr(when_queued, "run"):
+                try:
+                    when_queued.run(tx)
+                except Exception as e:
+                    self.log(f"when_queued callback error: {e}")
+
+            dialog_id = getattr(user, "id", 0) if user is not None else 0
+            if not dialog_id:
+                frag = get_last_fragment()
+                if frag is not None and hasattr(frag, "getDialogId"):
+                    dialog_id = extract_long(frag.getDialogId())
+
+            if user is not None and dialog_id:
+                try:
+                    from org.telegram.messenger import SendMessagesHelper, Utilities
+                    send_messages = SendMessagesHelper.getInstance(account)
+                    rand_id = Utilities.random.nextLong()
+                    local_msg = send_messages.createSendingGramTransfer(
+                        user, address, amount, comment, False, False, rand_id
+                    )
+                    if local_msg is not None:
+                        local_msg.messageOwner.send_state = 0
+                        if hasattr(local_msg.messageOwner, "action") and local_msg.messageOwner.action is not None:
+                            local_msg.messageOwner.action.transaction_id = tx.id
+                        send_messages.completeSendingGramTransfer(local_msg, None, True)
+                except Exception as e:
+                    self.log(f"createSendingGramTransfer error: {e}")
+                    self.send_local_gram_transfer(account, dialog_id, amount, comment or "")
+            elif dialog_id:
+                self.send_local_gram_transfer(account, dialog_id, amount, comment or "")
+
+            if when_sent is not None and hasattr(when_sent, "run"):
+                try:
+                    when_sent.run(None)
+                except Exception as e:
+                    self.log(f"when_sent callback error: {e}")
+
+            self.notify_wallet_updated(account)
+
+            if self.get_setting("show_bulletin", True):
+                self.show_gift_bulletin(account, f"Перевод {grams_float:g} GRAM отправлен!")
+
+            param.setResult(None)
+            self.log(f"GramWallet.send intercepted: {grams_float:g} GRAM to {address}")
+        except Exception as e:
+            self.log(f"Error in before_gram_wallet_send: {e}")
+
+    def before_card_set_holder(self, param):
+        if not self.get_setting("enable_wallet_card", True):
+            return
+        try:
+            custom_holder = str(self.get_setting("custom_card_holder", "")).strip()
+            if custom_holder:
+                from java.lang import String as JavaString
+                param.args[0] = JavaString(custom_holder.upper())
+        except Exception as e:
+            pass
+
+    def after_card_set_profile_card(self, param):
+        if not self.get_setting("enable_wallet_card", True):
+            return
+        try:
+            custom_holder = str(self.get_setting("custom_card_holder", "")).strip()
+            if custom_holder:
+                card_comp = param.thisObject
+                card_comp.setCardHolder(custom_holder.upper())
+        except Exception as e:
+            pass
+
+    def after_config_boolean_get(self, param):
+        if not self.get_setting("enable_wallet_transfers", True):
+            return
+        try:
+            obj = param.thisObject
+            f = obj.getClass().getDeclaredField("handler")
+            f.setAccessible(True)
+            handler = f.get(obj)
+            nf = handler.getClass().getDeclaredField("name")
+            nf.setAccessible(True)
+            name = str(nf.get(handler))
+            if name == "wallet_available":
+                from java.lang import Boolean as JavaBoolean
+                param.setResult(JavaBoolean(True))
+        except Exception:
+            pass
+
+    def notify_wallet_updated(self, account: int):
+        def _notify():
+            try:
+                from org.telegram.messenger import NotificationCenter, MessagesController, UserConfig
+                nc = NotificationCenter.getInstance(account)
+                nc.postNotificationName(NotificationCenter.walletUpdate)
+                nc.postNotificationName(NotificationCenter.dialogsNeedReload)
+
+                mc = MessagesController.getInstance(account)
+                self_id = UserConfig.getInstance(account).getClientUserId()
+                full = mc.getUserFull(self_id)
+                if full is not None and getattr(full, "wallet_card", None) is not None:
+                    gram = self._get_custom_gram_balance()
+                    full.wallet_card.balance = int(round(gram * 1_000_000_000))
+                    full.wallet_card.address = str(self.get_setting("custom_wallet_address", "UQCU-XOSZABACNVY2SQ9HBM1UURLUG2ZAPSMDNWB7CYABS2H")).strip()
+                    nc.postNotificationName(NotificationCenter.userInfoDidLoad, self_id, full)
+            except Exception as e:
+                self.log(f"Error in notify_wallet_updated: {e}")
+        safe_run_on_ui_thread(_notify)
+
     # --- Команды чата ---
 
     def on_send_message_hook(self, account: int, params: Any) -> HookResult:
@@ -1438,11 +1857,25 @@ class LocalGiftsPlugin(BasePlugin):
             return
 
         account = get_selected_account()
-        gram_amount = self._get_custom_gram_balance()
-        if gram_amount <= 0:
-            gram_amount = 0.498
-        nanograms = int(round(min(gram_amount, 10.0) * 1_000_000_000))
-        self.send_local_gram_transfer(account, dialog_id, nanograms, "Перевод GRAM")
+        def _open_or_send():
+            try:
+                from org.telegram.messenger import MessagesController
+                from org.telegram.ui.Wallet import WalletSendEnterAmount
+                frag = get_last_fragment()
+                user = MessagesController.getInstance(account).getUser(dialog_id)
+                if user is not None and frag is not None and hasattr(frag, "presentFragment"):
+                    frag.presentFragment(WalletSendEnterAmount(user))
+                    return
+            except Exception as e:
+                self.log(f"Error presenting WalletSendEnterAmount: {e}")
+
+            gram_amount = self._get_custom_gram_balance()
+            if gram_amount <= 0:
+                gram_amount = 0.498
+            nanograms = int(round(min(gram_amount, 10.0) * 1_000_000_000))
+            self.send_local_gram_transfer(account, dialog_id, nanograms, "Перевод GRAM")
+
+        safe_run_on_ui_thread(_open_or_send)
 
     # --- Получение объектов подарков ---
 
@@ -2123,7 +2556,6 @@ class LocalGiftsPlugin(BasePlugin):
             action = TLRPC.TL_messageActionGramTransfer()
             action.amount = amount_nanograms
             action.peer_address = str(self.get_setting("custom_wallet_address", "UQCU-XOSZABACNVY2SQ9HBM1UURLUG2ZAPSMDNWB7CYABS2H")).strip()
-            action.transaction_id = ""
             action.comment = comment.strip() if comment else None
             action.comment_encrypted = False
             action.comment_encrypted_preparing = False
@@ -2132,6 +2564,7 @@ class LocalGiftsPlugin(BasePlugin):
             message = TLRPC.TL_messageService()
             message.local_id = message.id = user_config.getNewMessageId()
             message.random_id = random.randint(1, 0x7FFFFFFFFFFFFFFF)
+            action.transaction_id = f"local_tx_{message.id}"
             message.dialog_id = dialog_id
             message.peer_id = peer
             message.from_id = messages_controller.getPeer(self_id)
@@ -2143,6 +2576,29 @@ class LocalGiftsPlugin(BasePlugin):
             message.send_state = 0
 
             user_config.saveConfig(False)
+
+            # Добавляем транзакцию в историю GramWallet
+            try:
+                from org.telegram.ui.Wallet import GramWallet
+                from org.telegram.tgnet.tl import TL_wallet
+                wallet = GramWallet.getInstance(account)
+                tx = TL_wallet.walletTransaction()
+                tx.id = action.transaction_id
+                tx.incoming = False
+                tx.pending = False
+                tx.comment = action.comment
+                tx.date = current_time
+                tx.amount = amount_nanograms
+                user_obj = messages_controller.getUser(dialog_id)
+                tx.peer = GramWallet.createRecipientPeer(user_obj, action.peer_address, None)
+                tx_list = wallet.getTransactions()
+                if tx_list is not None:
+                    tx_list.allTransactions.add(0, tx)
+                    tx_list.transactions.add(0, tx)
+                    tx_list.updatedTransactions()
+                    tx_list.notifyUpdate()
+            except Exception as tx_err:
+                self.log(f"Error adding tx to GramWallet history: {tx_err}")
 
             try:
                 msg_object = MessageObject(account, message, False, True)
@@ -2205,6 +2661,8 @@ class LocalGiftsPlugin(BasePlugin):
                         )
 
                     notification_center.postNotificationName(NotificationCenter.dialogsNeedReload)
+
+                    self.notify_wallet_updated(account)
 
                     grams_display = amount_nanograms / 1_000_000_000.0
                     if self.get_setting("show_bulletin", True):

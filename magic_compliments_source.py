@@ -2,6 +2,7 @@
 # Live typewriter compliments in Telegram chats with real-time animation.
 # Supports two modes: Cycling Carousel (replacing compliments with final summary)
 # and Accumulating Scroll (line-by-line build-up with grand finale).
+# Features realistic word-by-word typewriter effect with blinking cursor and comfortable reading pauses.
 
 import random
 import time
@@ -16,12 +17,12 @@ from ui.settings import Switch, Header, Divider, Input, Selector
 __id__ = "magic_compliments"
 __name__ = "Магические комплименты ✨"
 __description__ = (
-    "Живая печать комплиментов в чате с красивой анимацией в реальном времени. "
-    "Два режима: карусель с быстрой заменой или построчный свиток, "
-    "с богатой встроенной офлайн-базой на русском языке."
+    "Живая печать комплиментов в чате с эффектом настоящей печатной машинки. "
+    "Два режима: карусель с заменой или построчный свиток, комфортная скорость чтения, "
+    "живой курсор и богатая русская база."
 )
 __author__ = "@ka1zen_official"
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=13.0.0"
 __sdk_version__ = ">=1.4.0"
@@ -96,6 +97,28 @@ COMPLIMENTS_DB = {
 }
 
 EMOJIS = ["💖", "🌸", "✨", "💫", "🌷", "⭐", "🎀", "🕊️", "☕", "🌺", "👑", "🤍", "🌟", "🧸", "💕"]
+CURSORS = ["▍", "|", "✨", ""]
+READING_PRESETS = [2.5, 1.8, 1.2, 0.7]
+
+
+def split_into_typewriter_steps(text: str, target_steps: int = 4) -> List[str]:
+    """Разбивает текст на прогрессивные шаги для эффекта живой печати."""
+    words = text.strip().split()
+    if len(words) <= 2:
+        return [text]
+
+    steps = []
+    n = len(words)
+    step_indices = []
+    for i in range(1, target_steps):
+        idx = int(n * i / target_steps)
+        if idx > 0 and (not step_indices or idx > step_indices[-1]):
+            step_indices.append(idx)
+
+    for idx in step_indices:
+        steps.append(" ".join(words[:idx]))
+    steps.append(text)
+    return steps
 
 
 class MagicComplimentsPlugin(BasePlugin):
@@ -140,8 +163,8 @@ class MagicComplimentsPlugin(BasePlugin):
                 text="Режим по умолчанию",
                 default=0,
                 items=[
-                    "Режим 1: Карусель (быстрая замена)",
-                    "Режим 2: Построчный (свиток)"
+                    "Режим 1: Карусель (замена по одному)",
+                    "Режим 2: Построчный (свиток-список)"
                 ],
                 icon="msg_settings",
             ),
@@ -151,12 +174,49 @@ class MagicComplimentsPlugin(BasePlugin):
                 default="12",
                 subtext="Сколько комплиментов генерировать за один запуск (от 3 до 25)",
             ),
+            Divider(),
+            Header("Скорость и эффект печати"),
+            Selector(
+                key="speed_preset",
+                text="Время чтения комплимента",
+                default=1,
+                items=[
+                    "Спокойно и нежно (~2.5 сек)",
+                    "Оптимально (~1.8 сек)",
+                    "Динамично (~1.2 сек)",
+                    "Быстро (~0.7 сек)"
+                ],
+                icon="msg_schedule",
+            ),
             Input(
                 key="step_delay",
-                text="Задержка между комплиментами (сек)",
-                default="0.55",
-                subtext="Пауза для прочтения каждого комплимента (по умолчанию 0.55 сек)",
+                text="Точная пауза чтения (сек)",
+                default="1.8",
+                subtext="Время показа каждого комплимента (рекомендуется 1.8 - 2.5 сек, чтобы успеть прочесть)",
             ),
+            Selector(
+                key="typing_effect",
+                text="Эффект набора текста",
+                default=0,
+                items=[
+                    "Живая печатная машинка по словам с курсором",
+                    "Плавный набор (по частям)",
+                    "Без анимации набора (сразу фраза)"
+                ],
+            ),
+            Selector(
+                key="cursor_style",
+                text="Стиль курсора печатной машинки",
+                default=0,
+                items=[
+                    "▍ (Классический прямоугольник)",
+                    "| (Тонкая черта)",
+                    "✨ (Искорка)",
+                    "Без курсора"
+                ],
+            ),
+            Divider(),
+            Header("База и оформление"),
             Selector(
                 key="category",
                 text="Категория комплиментов",
@@ -171,18 +231,6 @@ class MagicComplimentsPlugin(BasePlugin):
                 ],
                 icon="msg_heart",
             ),
-            Selector(
-                key="typing_speed",
-                text="Эффект набора текста",
-                default=0,
-                items=[
-                    "Быстрая печать (по частям)",
-                    "Плавная печать (по буквам)",
-                    "Мгновенная смена (без печати)"
-                ],
-            ),
-            Divider(),
-            Header("Финальное оформление"),
             Input(
                 key="final_phrase",
                 text="Финальная подпись",
@@ -222,13 +270,35 @@ class MagicComplimentsPlugin(BasePlugin):
         random.shuffle(pool)
         if count <= len(pool):
             return pool[:count]
-        # Если запрошено больше, чем в базе, дополняем без соседних повторов
         res = pool[:]
         while len(res) < count:
             extra = pool[:]
             random.shuffle(extra)
             res.extend(extra)
         return res[:count]
+
+    def _get_cursor(self) -> str:
+        idx = self.get_setting("cursor_style", 0)
+        if 0 <= idx < len(CURSORS):
+            return CURSORS[idx]
+        return "▍"
+
+    def _resolve_delay(self, override_delay: Optional[float] = None) -> float:
+        """Определяет паузу на чтение: из команды, поля точного ввода или пресета."""
+        if override_delay is not None and override_delay > 0:
+            return max(0.4, min(5.0, override_delay))
+
+        try:
+            val = float(str(self.get_setting("step_delay", "1.8")).strip().replace(",", "."))
+            if 0.3 <= val <= 5.0:
+                return val
+        except Exception:
+            pass
+
+        preset_idx = self.get_setting("speed_preset", 1)
+        if 0 <= preset_idx < len(READING_PRESETS):
+            return READING_PRESETS[preset_idx]
+        return 1.8
 
     # --- Безопасное редактирование сообщения ---
 
@@ -240,46 +310,45 @@ class MagicComplimentsPlugin(BasePlugin):
 
     # --- Анимация Режима 1 (Карусель / Замена по очереди) ---
 
-    def _run_carousel_animation(self, account: int, msg_obj: Any, count: int, delay: float):
+    def _run_carousel_animation(self, account: int, msg_obj: Any, count: int, read_delay: float):
         compliments = self._select_compliments(count)
-        typing_mode = self.get_setting("typing_speed", 0)
+        typing_effect = self.get_setting("typing_effect", 0)
+        cursor = self._get_cursor()
         header_title = str(self.get_setting("carousel_title", "💖 Все эти слова — только для тебя:")).strip()
         final_phrase = str(self.get_setting("final_phrase", "💕 И ещё миллион причин восхищаться тобой каждый день! ✨")).strip()
 
         for idx, comp in enumerate(compliments, 1):
             emoji = EMOJIS[(idx - 1) % len(EMOJIS)]
 
-            if typing_mode == 0:
-                # Быстрая печать по частям
-                step1 = f"✨ [{idx}/{count}] {comp[:max(4, len(comp) // 3)]}..."
-                self._safe_edit(msg_obj, step1, account)
-                time.sleep(0.12)
+            if typing_effect == 0:
+                # Живая печатная машинка по словам с курсором
+                steps = split_into_typewriter_steps(comp, target_steps=4)
+                for step_text in steps[:-1]:
+                    disp = f"✨ [{idx}/{count}] {step_text} {cursor}".strip()
+                    self._safe_edit(msg_obj, disp, account)
+                    time.sleep(0.24)
 
-                step2 = f"✨ [{idx}/{count}] {comp[:max(8, len(comp) * 2 // 3)]}..."
-                self._safe_edit(msg_obj, step2, account)
-                time.sleep(0.12)
+                # Полный комплимент без курсора
+                full = f"{emoji} [{idx}/{count}] {comp}"
+                self._safe_edit(msg_obj, full, account)
+                time.sleep(read_delay)
+
+            elif typing_effect == 1:
+                # Плавный набор по половинкам
+                half = max(4, len(comp) // 2)
+                disp = f"✨ [{idx}/{count}] {comp[:half]} {cursor}".strip()
+                self._safe_edit(msg_obj, disp, account)
+                time.sleep(0.22)
 
                 full = f"{emoji} [{idx}/{count}] {comp}"
                 self._safe_edit(msg_obj, full, account)
-                time.sleep(delay)
-
-            elif typing_mode == 1:
-                # Плавная печать (4 шага)
-                quarter = max(3, len(comp) // 4)
-                for q in range(1, 4):
-                    sub = comp[:quarter * q]
-                    self._safe_edit(msg_obj, f"✨ [{idx}/{count}] {sub}...", account)
-                    time.sleep(0.09)
-
-                full = f"{emoji} [{idx}/{count}] {comp}"
-                self._safe_edit(msg_obj, full, account)
-                time.sleep(delay)
+                time.sleep(read_delay)
 
             else:
-                # Мгновенная смена
+                # Без анимации набора
                 full = f"{emoji} [{idx}/{count}] {comp}"
                 self._safe_edit(msg_obj, full, account)
-                time.sleep(delay)
+                time.sleep(read_delay)
 
         # Финальный шаг: вывод всех комплиментов сразу
         final_lines = [header_title, ""]
@@ -295,9 +364,10 @@ class MagicComplimentsPlugin(BasePlugin):
 
     # --- Анимация Режима 2 (Построчный свиток / Накопительный) ---
 
-    def _run_scroll_animation(self, account: int, msg_obj: Any, count: int, delay: float):
+    def _run_scroll_animation(self, account: int, msg_obj: Any, count: int, read_delay: float):
         compliments = self._select_compliments(count)
-        typing_mode = self.get_setting("typing_speed", 0)
+        typing_effect = self.get_setting("typing_effect", 0)
+        cursor = self._get_cursor()
         scroll_title = str(self.get_setting("scroll_title", "✨ Букет комплиментов для тебя:")).strip()
         final_phrase = str(self.get_setting("final_phrase", "💕 И ещё миллион причин восхищаться тобой каждый день! ✨")).strip()
 
@@ -309,17 +379,23 @@ class MagicComplimentsPlugin(BasePlugin):
 
             prev_text = (scroll_title + "\n\n" + "\n".join(accumulated) + "\n") if accumulated else (scroll_title + "\n\n")
 
-            if typing_mode in (0, 1):
-                # Набор текущей строки
-                part = f"{prev_text}{bullet} {comp[:max(4, len(comp) // 2)]}..."
+            if typing_effect == 0:
+                # Печатаем строку по словам с курсором
+                steps = split_into_typewriter_steps(comp, target_steps=3)
+                for step_text in steps[:-1]:
+                    part = f"{prev_text}{bullet} {step_text} {cursor}".strip()
+                    self._safe_edit(msg_obj, part, account)
+                    time.sleep(0.24)
+            elif typing_effect == 1:
+                part = f"{prev_text}{bullet} {comp[:max(4, len(comp) // 2)]} {cursor}".strip()
                 self._safe_edit(msg_obj, part, account)
-                time.sleep(0.14)
+                time.sleep(0.22)
 
             full_line = f"{bullet} {comp}"
             accumulated.append(full_line)
             current_total = scroll_title + "\n\n" + "\n".join(accumulated)
             self._safe_edit(msg_obj, current_total, account)
-            time.sleep(delay)
+            time.sleep(read_delay)
 
         # Финальный шаг: добавление завершающей фразы
         if final_phrase:
@@ -330,7 +406,7 @@ class MagicComplimentsPlugin(BasePlugin):
 
     # --- Фоновый поток анимации ---
 
-    def _start_animation_thread(self, account: int, dialog_id: int, mode: int, count: int):
+    def _start_animation_thread(self, account: int, dialog_id: int, mode: int, count: int, override_delay: Optional[float] = None):
         def _worker():
             # 1. Ждём регистрации отправленного сообщения
             time.sleep(0.25)
@@ -377,12 +453,8 @@ class MagicComplimentsPlugin(BasePlugin):
                     break
                 time.sleep(0.1)
 
-            # 3. Читаем задержку из настроек
-            try:
-                delay = float(str(self.get_setting("step_delay", "0.55")).strip().replace(",", "."))
-                delay = max(0.2, min(3.0, delay))
-            except Exception:
-                delay = 0.55
+            # 3. Вычисляем комфортное время показа
+            delay = self._resolve_delay(override_delay)
 
             # 4. Запускаем выбранный режим
             if mode == 1:
@@ -415,7 +487,6 @@ class MagicComplimentsPlugin(BasePlugin):
                 return HookResult()
 
             parts = text.split()
-            # По умолчанию: режим из настроек (0 -> Режим 1, 1 -> Режим 2)
             default_mode_setting = self.get_setting("default_mode", 0)
             mode = 1 if default_mode_setting == 0 else 2
 
@@ -424,22 +495,37 @@ class MagicComplimentsPlugin(BasePlugin):
             except Exception:
                 count = 12
 
-            # Парсинг аргументов команды, например: .comp 1 или .comp 2 15
-            if len(parts) > 1:
-                try:
-                    arg1 = int(parts[1])
-                    if arg1 in (1, 2):
-                        mode = arg1
-                    else:
-                        count = arg1
-                except ValueError:
-                    pass
+            override_delay = None
 
-            if len(parts) > 2:
-                try:
-                    count = int(parts[2])
-                except ValueError:
-                    pass
+            # Парсинг аргументов:
+            # .comp
+            # .comp 1
+            # .comp 2
+            # .comp 1 12
+            # .comp 1 12 2.2
+            # .comp slow / .comp fast / .comp 1 slow
+            for arg in parts[1:]:
+                lower_arg = arg.lower()
+                if lower_arg in ("slow", "медленно"):
+                    override_delay = 2.5
+                elif lower_arg in ("fast", "быстро"):
+                    override_delay = 1.0
+                elif lower_arg in ("normal", "нормально"):
+                    override_delay = 1.8
+                elif arg in ("1", "2") and mode == (1 if default_mode_setting == 0 else 2):
+                    mode = int(arg)
+                else:
+                    try:
+                        if "." in arg or "," in arg:
+                            override_delay = float(arg.replace(",", "."))
+                        else:
+                            val = int(arg)
+                            if val in (1, 2) and parts.index(arg) == 1:
+                                mode = val
+                            else:
+                                count = val
+                    except ValueError:
+                        pass
 
             count = max(3, min(30, count))
             dialog_id = getattr(params, "peer", 0)
@@ -448,8 +534,8 @@ class MagicComplimentsPlugin(BasePlugin):
             params.message = "✨"
 
             # Запускаем фоновую анимацию
-            self._start_animation_thread(account, dialog_id, mode, count)
-            self.log(f"Started compliments animation (mode={mode}, count={count}, dialog={dialog_id})")
+            self._start_animation_thread(account, dialog_id, mode, count, override_delay)
+            self.log(f"Started compliments animation (mode={mode}, count={count}, delay={override_delay}, dialog={dialog_id})")
 
             return HookResult(strategy=HookStrategy.MODIFY, params=params)
         except Exception as e:

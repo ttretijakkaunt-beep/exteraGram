@@ -204,16 +204,20 @@ class LocalGiftsPlugin(BasePlugin):
         def _apply_initial_stars():
             try:
                 custom_stars = self._get_custom_stars()
-                if custom_stars > 0:
-                    from org.telegram.ui.Stars import StarsController
-                    from org.telegram.tgnet.tl import TL_stars
-                    from org.telegram.messenger import NotificationCenter
-                    account = get_selected_account()
-                    sc = StarsController.getInstance(account)
-                    sc.balance = TL_stars.StarsAmount.ofStars(int(custom_stars))
-                    NotificationCenter.getInstance(account).postNotificationName(
-                        NotificationCenter.starBalanceUpdated
-                    )
+                if custom_stars <= 0:
+                    custom_stars = 5000
+                    self._cached_custom_stars = 5000
+                    self._stars_cache_valid = True
+                    self.set_setting("custom_stars", "5000")
+                from org.telegram.ui.Stars import StarsController
+                from org.telegram.tgnet.tl import TL_stars
+                from org.telegram.messenger import NotificationCenter
+                account = get_selected_account()
+                sc = StarsController.getInstance(account)
+                sc.balance = TL_stars.StarsAmount.ofStars(int(custom_stars))
+                NotificationCenter.getInstance(account).postNotificationName(
+                    NotificationCenter.starBalanceUpdated
+                )
             except Exception as e:
                 self.log(f"Apply initial stars error: {e}")
 
@@ -462,40 +466,83 @@ class LocalGiftsPlugin(BasePlugin):
 
     # --- Определение цены подарка ---
 
-    def get_gift_price(self, gift: Any) -> int:
+    def get_gift_price(self, gift: Any, upgraded: bool = False) -> int:
+        """Определяет точную цену подарка в звёздах Telegram."""
         if gift is None:
             return 25
 
-        if hasattr(gift, "stars") and getattr(gift, "stars", 0):
-            try:
-                s = int(gift.stars)
-                if s > 0:
-                    return s
-            except Exception:
-                pass
+        # 1. Если это уникальный (NFT) подарок - проверяем getResellStars()
+        try:
+            if hasattr(gift, "getResellStars"):
+                stars = invoke_java_method(gift, "getResellStars")
+                if stars is not None and int(stars) > 0:
+                    return int(stars)
+        except Exception:
+            pass
 
-        if hasattr(gift, "getResellAmount"):
-            try:
+        # 2. Проверяем getResellAmount(STARS) -> asDecimal()
+        try:
+            if hasattr(gift, "getResellAmount"):
                 from org.telegram.messenger.utils.tlutils import AmountUtils
                 res = gift.getResellAmount(AmountUtils.Currency.STARS)
-                if res and hasattr(res, "toTl"):
-                    tl = res.toTl()
-                    if getattr(tl, "amount", 0) > 0:
-                        return int(tl.amount)
-            except Exception:
-                pass
+                if res is not None:
+                    if hasattr(res, "asDecimal"):
+                        val = int(res.asDecimal())
+                        if val > 0:
+                            return val
+                    if hasattr(res, "toTl"):
+                        tl = res.toTl()
+                        if getattr(tl, "amount", 0) > 0:
+                            return int(tl.amount)
+        except Exception:
+            pass
 
-        if hasattr(gift, "resell_amount") and gift.resell_amount:
-            try:
-                if not gift.resell_amount.isEmpty():
-                    for r in gift.resell_amount:
+        # 3. Проверяем коллекцию resell_amount напрямую
+        try:
+            if hasattr(gift, "resell_amount") and gift.resell_amount:
+                for r in gift.resell_amount:
+                    try:
+                        from org.telegram.messenger.utils.tlutils import AmountUtils
+                        if hasattr(r, "getCurrency") and r.getCurrency() == AmountUtils.Currency.STARS:
+                            amt = getattr(r, "amount", 0)
+                            if amt and int(amt) > 0:
+                                return int(amt)
+                    except Exception:
                         amt = getattr(r, "amount", 0)
                         if amt and int(amt) > 0:
                             return int(amt)
+        except Exception:
+            pass
+
+        # 4. Базовая стоимость stars для обычных подарков
+        base_stars = 0
+        if hasattr(gift, "stars") and getattr(gift, "stars", 0):
+            try:
+                base_stars = int(gift.stars)
             except Exception:
                 pass
 
-        for attr in ("value_amount", "resell_min_stars", "offer_min_stars"):
+        # Стоимость улучшения upgrade_stars
+        upgrade_stars = 0
+        if hasattr(gift, "upgrade_stars") and getattr(gift, "upgrade_stars", 0):
+            try:
+                upgrade_stars = int(gift.upgrade_stars)
+            except Exception:
+                pass
+
+        if upgraded:
+            total = base_stars + upgrade_stars
+            if total > 0:
+                return total
+
+        if base_stars > 0:
+            return base_stars
+
+        if upgrade_stars > 0:
+            return upgrade_stars
+
+        # 5. Проверяем минимальную цену перепродажи или оффера (Исключая фиатный value_amount!)
+        for attr in ("resell_min_stars", "offer_min_stars"):
             val = getattr(gift, attr, 0)
             if val:
                 try:
@@ -586,7 +633,7 @@ class LocalGiftsPlugin(BasePlugin):
                 if frag is not None and hasattr(frag, "getDialogId"):
                     dialog_id = extract_long(frag.getDialogId())
 
-            price = self.get_gift_price(gift)
+            price = self.get_gift_price(gift, upgraded=upgraded)
             account = get_selected_account()
 
             # Проверяем тип подарка: уникальный (NFT) или обычный
@@ -730,7 +777,7 @@ class LocalGiftsPlugin(BasePlugin):
                     text = action.message
 
             # 5. Определяем стоимость
-            price = self.get_gift_price(gift)
+            price = self.get_gift_price(gift, upgraded=upgrade)
 
             # 6. Проверяем, уникальный ли это подарок (NFT) или обычный
             is_unique = (

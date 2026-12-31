@@ -1,0 +1,1837 @@
+# exteraGram plugin: Local Gifts & Money (GRAM) by @ka1zen_official
+# Allows sending local star gifts, NFT (unique) gifts, Telegram Premium, and GRAM (Money) transfers in any chat,
+# plus displaying and configuring the interactive GRAM Wallet Card in profile with custom balance and address.
+
+from typing import Any, Optional, Dict, List
+from base_plugin import BasePlugin, HookResult, HookStrategy, MenuItemData, MenuItemType
+from hook_utils import find_class
+from android_utils import run_on_ui_thread
+from client_utils import get_selected_account, get_last_fragment
+from ui.settings import Switch, Header, Divider, Input, Selector
+
+try:
+    from java.util import ArrayList
+except Exception:
+    class ArrayList(list):  # type: ignore
+        def add(self, item):
+            self.append(item)
+        def size(self):
+            return len(self)
+        def isEmpty(self):
+            return len(self) == 0
+        def get(self, idx):
+            return self[idx]
+
+try:
+    from java.lang import Long, Integer, Boolean
+except Exception:
+    Long = int  # type: ignore
+    Integer = int  # type: ignore
+    Boolean = bool  # type: ignore
+
+def safe_run_on_ui_thread(func: Any, delay: int = 0):
+    try:
+        run_on_ui_thread(func, delay)
+    except Exception:
+        try:
+            from org.telegram.messenger import AndroidUtilities
+            AndroidUtilities.runOnUIThread(func, delay)
+        except Exception:
+            try:
+                func()
+            except Exception:
+                pass
+
+
+def extract_long(val: Any, default: int = 0) -> int:
+    if val is None:
+        return default
+    try:
+        if hasattr(val, "longValue"):
+            return int(val.longValue())
+        return int(val)
+    except Exception:
+        return default
+
+
+def extract_bool(val: Any, default: bool = False) -> bool:
+    if val is None:
+        return default
+    try:
+        if hasattr(val, "booleanValue"):
+            return bool(val.booleanValue())
+        return bool(val)
+    except Exception:
+        return default
+
+
+def get_java_field(obj: Any, field_name: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    try:
+        cls = obj.getClass()
+        while cls is not None and cls.getName() != "java.lang.Object":
+            try:
+                field = cls.getDeclaredField(field_name)
+                field.setAccessible(True)
+                val = field.get(obj)
+                if val is not None:
+                    return val
+            except Exception:
+                pass
+            cls = cls.getSuperclass()
+    except Exception:
+        pass
+    try:
+        return getattr(obj, field_name, default)
+    except Exception:
+        return default
+
+
+def invoke_java_method(obj: Any, method_name: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    try:
+        cls = obj.getClass()
+        while cls is not None and cls.getName() != "java.lang.Object":
+            try:
+                method = cls.getDeclaredMethod(method_name)
+                method.setAccessible(True)
+                return method.invoke(obj)
+            except Exception:
+                pass
+            cls = cls.getSuperclass()
+    except Exception:
+        pass
+    try:
+        m = getattr(obj, method_name, None)
+        if callable(m):
+            return m()
+    except Exception:
+        pass
+    return default
+
+
+
+__id__ = "local_gifts"
+__name__ = "Локальные подарки и Деньги (GRAM)"
+__description__ = (
+    "Позволяет отправлять локальные обычные, NFT подарки, Telegram Premium и переводы GRAM (Деньги) в любых чатах: "
+    "подарки и переводы отображаются локально, не требуют звёзд/Fragment/блокчейна. "
+    "Поддерживает интерактивную карточку Денег (GRAM) в профиле и точный визуальный баланс звёзд и GRAM."
+)
+__author__ = "@ka1zen_official"
+__version__ = "1.9.0"
+__icon__ = "exteraPlugins/1"
+__app_version__ = ">=13.0.0"
+__sdk_version__ = ">=1.4.0"
+
+
+class LocalGiftsPlugin(BasePlugin):
+    _cached_custom_stars: int = 0
+    _stars_cache_valid: bool = False
+    _cached_custom_gram: float = 0.498
+    _gram_cache_valid: bool = False
+
+    def safe_hook_methods(self, cls: Any, method_name: str, before: Optional[Any] = None, after: Optional[Any] = None):
+        """Безопасно регистрирует хуки методов с перехватом любых исключений."""
+        if cls is None:
+            return None
+        try:
+            return self.hook_all_methods(cls, method_name, before=before, after=after)
+        except Exception as e:
+            cls_name = getattr(cls, "__name__", str(cls))
+            self.log(f"Safe hook error for '{method_name}' on {cls_name}: {e}")
+            return None
+
+    def on_plugin_load(self):
+        self._stars_cache_valid = False
+        self._gram_cache_valid = False
+        self._get_custom_stars()
+        self._get_custom_gram_balance()
+
+        # Регистрация хука на отправку сообщений для команд .gift, .nft, .premium и .gram
+        try:
+            self.add_on_send_message_hook()
+        except Exception as e:
+            self.log(f"Error adding on_send_message_hook: {e}")
+
+        # Предзагрузка каталога подарков
+        def _preload_gifts():
+            try:
+                from org.telegram.ui.Stars import StarsController
+                account = get_selected_account()
+                sc = StarsController.getInstance(account)
+                if not sc.gifts or sc.gifts.isEmpty():
+                    sc.loadStarGifts()
+            except Exception as e:
+                self.log(f"Preload gifts error: {e}")
+
+        safe_run_on_ui_thread(_preload_gifts)
+
+        # 1. Перехват покупки/отправки подарков и баланса в StarsController
+        stars_controller_cls = find_class("org.telegram.ui.Stars.StarsController")
+        if stars_controller_cls:
+            self.safe_hook_methods(stars_controller_cls, "buyStarGift", before=self.before_buy_star_gift)
+            self.safe_hook_methods(stars_controller_cls, "buyResellingGift", before=self.before_buy_reselling_gift)
+            self.safe_hook_methods(stars_controller_cls, "getResellingGiftForm", before=self.before_get_reselling_gift_form)
+            self.safe_hook_methods(stars_controller_cls, "buyPremiumGift", before=self.before_buy_premium_gift)
+            self.safe_hook_methods(stars_controller_cls, "getBalance", before=self.before_get_balance)
+            self.safe_hook_methods(stars_controller_cls, "balanceAvailable", before=self.before_balance_available)
+            self.log("Hooks on StarsController registered")
+
+        # 2. Перехват действий в шторке уникальных/NFT подарков (StarGiftSheet)
+        star_gift_sheet_cls = find_class("org.telegram.ui.Stars.StarGiftSheet")
+        if star_gift_sheet_cls:
+            self.safe_hook_methods(star_gift_sheet_cls, "performBuyPressed", before=self.before_perform_buy_pressed)
+            self.safe_hook_methods(star_gift_sheet_cls, "doTransfer", before=self.before_do_transfer)
+            self.log("Hooks on StarGiftSheet registered")
+
+        # 3. Перехват в SendGiftSheet (прямая покупка обычного подарка и Premium)
+        send_gift_sheet_cls = find_class("org.telegram.ui.Gifts.SendGiftSheet")
+        if send_gift_sheet_cls:
+            self.safe_hook_methods(send_gift_sheet_cls, "buyStarGift", before=self.before_send_gift_sheet_buy)
+            self.safe_hook_methods(send_gift_sheet_cls, "buyPremiumTier", before=self.before_buy_premium_tier)
+            self.log("Hooks on SendGiftSheet registered")
+
+        # 4. Хук MessagesController для инъекции карточки Денег (GRAM) в профиль
+        messages_controller_cls = find_class("org.telegram.messenger.MessagesController")
+        if messages_controller_cls:
+            self.safe_hook_methods(messages_controller_cls, "getUserFull", after=self.after_get_user_full)
+            self.log("Hook on MessagesController.getUserFull registered")
+
+        # Применение начального кастомного баланса звёзд
+        def _apply_initial_stars():
+            try:
+                custom_stars = self._get_custom_stars()
+                if custom_stars > 0:
+                    from org.telegram.ui.Stars import StarsController
+                    from org.telegram.tgnet.tl import TL_stars
+                    from org.telegram.messenger import NotificationCenter
+                    account = get_selected_account()
+                    sc = StarsController.getInstance(account)
+                    sc.balance = TL_stars.StarsAmount.ofStars(int(custom_stars))
+                    NotificationCenter.getInstance(account).postNotificationName(
+                        NotificationCenter.starBalanceUpdated
+                    )
+            except Exception as e:
+                self.log(f"Apply initial stars error: {e}")
+
+        safe_run_on_ui_thread(_apply_initial_stars)
+
+        def _notify_loaded():
+            try:
+                account = get_selected_account()
+                self.show_gift_bulletin(account, "Локальные подарки и GRAM активированы!")
+            except Exception:
+                pass
+
+        safe_run_on_ui_thread(_notify_loaded, 500)
+
+        # Добавление пунктов в меню чата (3 точки)
+        try:
+            self.add_menu_item(MenuItemData(
+                menu_type=MenuItemType.CHAT_ACTION_MENU,
+                text="Отправить подарок (локально)",
+                item_id="send_local_gift",
+                on_click=self.on_chat_menu_gift_click,
+                icon="msg_gift",
+            ))
+            self.add_menu_item(MenuItemData(
+                menu_type=MenuItemType.CHAT_ACTION_MENU,
+                text="Отправить GRAM (локально)",
+                item_id="send_local_gram",
+                on_click=self.on_chat_menu_gram_click,
+                icon="menu_wallet",
+            ))
+        except Exception as e:
+            self.log(f"Error adding menu items: {e}")
+
+    def create_settings(self):
+        return [
+            Header("Подарки и Premium"),
+            Switch(
+                key="intercept_send_gift_sheet",
+                text="Перехват стандартного меню подарков",
+                default=True,
+                subtext="При отправке обычных, NFT подарков и Premium они отправляются локально и бесплатно",
+            ),
+            Switch(
+                key="enable_chat_command",
+                text="Команды в чате (.gift, .nft, .premium, .gram)",
+                default=True,
+                subtext="Отправка: .gift [текст], .nft [текст], .premium [месяцы] [текст] или .gram [кол-во] [коммент]",
+            ),
+            Selector(
+                key="gift_selection_mode",
+                text="Выбор подарка для команды .gift",
+                default=0,
+                items=["Случайный подарок", "Первый подарок в каталоге"],
+            ),
+            Divider(),
+            Header("Баланс и отображение звёзд"),
+            Input(
+                key="custom_stars",
+                text="Кастомное количество звёзд",
+                default="0",
+                subtext="Локальный визуальный баланс в разделе «Звёзды Telegram» (0 — реальный баланс)",
+            ),
+            Switch(
+                key="deduct_visual_stars",
+                text="Списывать визуальные звёзды",
+                default=True,
+                subtext="Уменьшать баланс звёзд на точную стоимость отправленного подарка",
+            ),
+            Divider(),
+            Header("Деньги / Кошелёк GRAM (Новая фича)"),
+            Switch(
+                key="enable_wallet_card",
+                text="Карточка Денег (GRAM) в профиле",
+                default=True,
+                subtext="Отображать баланс и интерактивную карточку Денег/GRAM в вашем профиле",
+            ),
+            Input(
+                key="custom_gram_balance",
+                text="Кастомный баланс GRAM",
+                default="0.498",
+                subtext="Отображаемый баланс GRAM в профиле и на карточке (например: 0.498 или 1000)",
+            ),
+            Input(
+                key="custom_wallet_address",
+                text="Адрес кошелька GRAM",
+                default="UQCU-XOSZABACNVY2SQ9HBM1UURLUG2ZAPSMDNWB7CYABS2H",
+                subtext="Блокчейн-адрес TON/GRAM, отображаемый на карточке в профиле и при переводах",
+            ),
+            Switch(
+                key="deduct_visual_gram",
+                text="Списывать визуальные GRAM",
+                default=True,
+                subtext="Уменьшать баланс GRAM при отправке перевода через .gram или меню",
+            ),
+            Divider(),
+            Header("Параметры подарка"),
+            Input(
+                key="gift_message",
+                text="Сообщение к подарку",
+                default="С днем рождения!",
+                subtext="Текст сообщения по умолчанию при отправке подарка",
+            ),
+            Switch(
+                key="anonymous",
+                text="Анонимный подарок",
+                default=False,
+                subtext="Скрывать имя отправителя при отправке подарка",
+            ),
+            Switch(
+                key="allow_upgrade",
+                text="Разрешить улучшение",
+                default=True,
+                subtext="Разрешать улучшение подарка получателем",
+            ),
+            Switch(
+                key="hide_my_name",
+                text="Скрыть имя отправителя",
+                default=False,
+                subtext="Не показывать имя отправителя в деталях подарка",
+            ),
+            Switch(
+                key="show_bulletin",
+                text="Уведомление об отправке",
+                default=True,
+                subtext="Показывать всплывающее уведомление при успешной отправке локального подарка или перевода",
+            ),
+        ]
+
+    # --- Баланс звёзд ---
+
+    def _get_custom_stars(self) -> int:
+        if self._stars_cache_valid:
+            return self._cached_custom_stars
+        try:
+            val = str(self.get_setting("custom_stars", "0")).strip()
+            self._cached_custom_stars = max(0, int(val))
+        except Exception:
+            self._cached_custom_stars = 0
+        self._stars_cache_valid = True
+        return self._cached_custom_stars
+
+    def _deduct_custom_stars(self, amount: int) -> int:
+        if not self.get_setting("deduct_visual_stars", True):
+            return self._get_custom_stars()
+
+        current = self._get_custom_stars()
+        if current <= 0:
+            return 0
+
+        deduct_amount = max(1, int(amount))
+        new_balance = max(0, current - deduct_amount)
+
+        self._cached_custom_stars = new_balance
+        self._stars_cache_valid = True
+        self.set_setting("custom_stars", str(new_balance))
+
+        def _update_balance():
+            try:
+                from org.telegram.ui.Stars import StarsController
+                from org.telegram.tgnet.tl import TL_stars
+                from org.telegram.messenger import NotificationCenter
+                account = get_selected_account()
+                sc = StarsController.getInstance(account)
+                sc.balance = TL_stars.StarsAmount.ofStars(int(new_balance))
+                NotificationCenter.getInstance(account).postNotificationName(
+                    NotificationCenter.starBalanceUpdated
+                )
+            except Exception as e:
+                self.log(f"Error updating deducted stars: {e}")
+
+        safe_run_on_ui_thread(_update_balance)
+        self.log(f"Deducted {deduct_amount} visual stars. New balance: {new_balance}")
+        return new_balance
+
+    # --- Баланс GRAM (Деньги) ---
+
+    def _get_custom_gram_balance(self) -> float:
+        if self._gram_cache_valid:
+            return self._cached_custom_gram
+        try:
+            val = str(self.get_setting("custom_gram_balance", "0.498")).strip()
+            self._cached_custom_gram = max(0.0, float(val))
+        except Exception:
+            self._cached_custom_gram = 0.498
+        self._gram_cache_valid = True
+        return self._cached_custom_gram
+
+    def _deduct_custom_gram(self, amount: float) -> float:
+        if not self.get_setting("deduct_visual_gram", True):
+            return self._get_custom_gram_balance()
+
+        current = self._get_custom_gram_balance()
+        if current <= 0.0:
+            return 0.0
+
+        new_balance = max(0.0, current - amount)
+        self._cached_custom_gram = new_balance
+        self._gram_cache_valid = True
+        self.set_setting("custom_gram_balance", f"{new_balance:g}")
+        self.log(f"Deducted {amount:g} visual GRAM. New balance: {new_balance:g}")
+        return new_balance
+
+    # --- Определение цены подарка ---
+
+    def get_gift_price(self, gift: Any) -> int:
+        if gift is None:
+            return 25
+
+        if hasattr(gift, "stars") and getattr(gift, "stars", 0):
+            try:
+                s = int(gift.stars)
+                if s > 0:
+                    return s
+            except Exception:
+                pass
+
+        if hasattr(gift, "getResellAmount"):
+            try:
+                from org.telegram.messenger import AmountUtils
+                res = gift.getResellAmount(AmountUtils.Currency.STARS)
+                if res and hasattr(res, "toTl"):
+                    tl = res.toTl()
+                    if getattr(tl, "amount", 0) > 0:
+                        return int(tl.amount)
+            except Exception:
+                pass
+
+        if hasattr(gift, "resell_amount") and gift.resell_amount:
+            try:
+                if not gift.resell_amount.isEmpty():
+                    for r in gift.resell_amount:
+                        amt = getattr(r, "amount", 0)
+                        if amt and int(amt) > 0:
+                            return int(amt)
+            except Exception:
+                pass
+
+        for attr in ("value_amount", "resell_min_stars", "offer_min_stars"):
+            val = getattr(gift, attr, 0)
+            if val:
+                try:
+                    v = int(val)
+                    if v > 0:
+                        return v
+                except (ValueError, TypeError):
+                    pass
+
+        return 25
+
+    def dismiss_all_gift_sheets(self):
+        def _dismiss():
+            try:
+                fragment = get_last_fragment()
+                if fragment is not None:
+                    dialog = getattr(fragment, "visibleDialog", None)
+                    if dialog is not None and hasattr(dialog, "dismiss"):
+                        dialog.dismiss()
+                    sheet = getattr(fragment, "currentSheet", None)
+                    if sheet is not None and hasattr(sheet, "dismiss"):
+                        sheet.dismiss()
+            except Exception:
+                pass
+        safe_run_on_ui_thread(_dismiss)
+
+    # --- Хуки StarsController ---
+
+    def before_get_balance(self, param):
+        custom_stars = self._get_custom_stars()
+        if custom_stars <= 0:
+            return
+
+        try:
+            this_obj = param.thisObject
+            if this_obj is not None and getattr(this_obj, "ton", False):
+                return
+
+            from org.telegram.tgnet.tl import TL_stars
+            stars_obj = TL_stars.StarsAmount.ofStars(int(custom_stars))
+
+            if this_obj is not None:
+                try:
+                    this_obj.balance = stars_obj
+                except Exception:
+                    pass
+
+            ret_type = param.method.getReturnType()
+            ret_type_name = ret_type.getName() if ret_type is not None else ""
+            if ret_type_name in ("long", "java.lang.Long"):
+                param.setResult(Long(int(custom_stars)))
+            elif ret_type_name in ("int", "java.lang.Integer"):
+                param.setResult(Integer(int(custom_stars)))
+            else:
+                param.setResult(stars_obj)
+        except Exception:
+            pass
+
+    def before_balance_available(self, param):
+        if self._get_custom_stars() > 0:
+            this_obj = param.thisObject
+            if this_obj is not None and getattr(this_obj, "ton", False):
+                return
+            param.setResult(True)
+
+    def before_buy_star_gift(self, param):
+        if not self.get_setting("intercept_send_gift_sheet", True):
+            return
+
+        try:
+            args = param.args
+            gift = args[0]
+            anonymous = bool(args[1]) if len(args) > 1 else False
+            upgraded = bool(args[2]) if len(args) > 2 else False
+            dialog_id = extract_long(args[3]) if len(args) > 3 else 0
+            text = args[4] if len(args) > 4 else None
+            when_done = args[5] if len(args) > 5 else None
+
+            if not dialog_id:
+                frag = get_last_fragment()
+                if frag is not None and hasattr(frag, "getDialogId"):
+                    dialog_id = extract_long(frag.getDialogId())
+
+            price = self.get_gift_price(gift)
+            account = get_selected_account()
+
+            success = False
+            if dialog_id:
+                success = self.send_local_gift(account, dialog_id, gift, text, anonymous, upgrade=upgraded, price=price)
+                if success:
+                    self._deduct_custom_stars(price)
+
+            if when_done is not None:
+                def _finish():
+                    try:
+                        when_done.run(True, None)
+                    except Exception:
+                        try:
+                            from java.lang import Boolean
+                            when_done.run(Boolean.TRUE, None)
+                        except Exception:
+                            pass
+                safe_run_on_ui_thread(_finish)
+
+            self.dismiss_all_gift_sheets()
+            param.setResult(None)
+            self.log(f"Local star gift sent to dialog_id={dialog_id} ({price} stars, success={success}) in buyStarGift")
+        except Exception as e:
+            self.log(f"Error in before_buy_star_gift: {e}")
+
+    def before_send_gift_sheet_buy(self, param):
+        """Прямой перехват нажатия кнопки «Подарить» в SendGiftSheet."""
+        if not self.get_setting("intercept_send_gift_sheet", True):
+            return
+
+        try:
+            sheet = param.thisObject
+            account = get_selected_account()
+
+            # 1. Извлекаем dialogId (приватное поле) с несколькими fallback
+            dialog_id = extract_long(get_java_field(sheet, "dialogId", 0))
+            if not dialog_id:
+                try:
+                    bf = sheet.getBaseFragment() if hasattr(sheet, "getBaseFragment") else None
+                    if bf is not None and hasattr(bf, "getDialogId"):
+                        dialog_id = extract_long(bf.getDialogId())
+                except Exception:
+                    pass
+            if not dialog_id:
+                try:
+                    last_frag = get_last_fragment()
+                    if last_frag is not None and hasattr(last_frag, "getDialogId"):
+                        dialog_id = extract_long(last_frag.getDialogId())
+                except Exception:
+                    pass
+
+            # 2. Извлекаем подарок (приватное поле starGift)
+            gift = get_java_field(sheet, "starGift")
+            if gift is None:
+                action = get_java_field(sheet, "action")
+                if action is not None and hasattr(action, "gift"):
+                    gift = action.gift
+            if gift is None:
+                gift = self.get_star_gift(account)
+
+            # 3. Извлекаем параметры anonymous и upgrade
+            anonymous = extract_bool(get_java_field(sheet, "anonymous", False))
+            upgrade = extract_bool(get_java_field(sheet, "upgrade", False))
+
+            # 4. Извлекаем текст прикрепленного сообщения
+            text = invoke_java_method(sheet, "getMessage")
+            if text is None:
+                action = get_java_field(sheet, "action")
+                if action is not None and hasattr(action, "message"):
+                    text = action.message
+
+            # 5. Определяем стоимость
+            price = self.get_gift_price(gift)
+
+            # 6. Отправляем локальный подарок!
+            success = False
+            if dialog_id:
+                success = self.send_local_gift(account, dialog_id, gift, text, anonymous, upgrade=upgrade, price=price)
+                if success:
+                    self._deduct_custom_stars(price)
+
+            # 7. Закрываем родительскую шторку и SendGiftSheet
+            close_parent = get_java_field(sheet, "closeParentSheet")
+            def _dismiss():
+                try:
+                    if close_parent is not None and hasattr(close_parent, "run"):
+                        close_parent.run()
+                except Exception:
+                    pass
+                try:
+                    sheet.dismiss()
+                except Exception:
+                    pass
+            safe_run_on_ui_thread(_dismiss)
+
+            param.setResult(None)
+            self.log(f"Local star gift sent from SendGiftSheet.buyStarGift (dialog_id={dialog_id}, price={price}, success={success})")
+        except Exception as e:
+            self.log(f"Error in before_send_gift_sheet_buy: {e}")
+
+    def before_buy_premium_tier(self, param):
+        if not self.get_setting("intercept_send_gift_sheet", True):
+            return
+
+        try:
+            sheet = param.thisObject
+            account = get_selected_account()
+
+            dialog_id = extract_long(get_java_field(sheet, "dialogId", 0))
+            if not dialog_id:
+                try:
+                    bf = sheet.getBaseFragment() if hasattr(sheet, "getBaseFragment") else None
+                    if bf is not None and hasattr(bf, "getDialogId"):
+                        dialog_id = extract_long(bf.getDialogId())
+                except Exception:
+                    pass
+            if not dialog_id:
+                try:
+                    last_frag = get_last_fragment()
+                    if last_frag is not None and hasattr(last_frag, "getDialogId"):
+                        dialog_id = extract_long(last_frag.getDialogId())
+                except Exception:
+                    pass
+
+            premium_tier = get_java_field(sheet, "premiumTier")
+            months = 3
+            price = 1000
+            if premium_tier is not None and hasattr(premium_tier, "getMonths"):
+                months = premium_tier.getMonths()
+                price = months * 350
+                if hasattr(premium_tier, "getStarsPrice"):
+                    try:
+                        p = premium_tier.getStarsPrice()
+                        if p and p > 0:
+                            price = p
+                    except Exception:
+                        pass
+
+            text = invoke_java_method(sheet, "getMessage")
+
+            success = False
+            if dialog_id:
+                success = self.send_local_premium_gift(account, dialog_id, months, text, price=price)
+                if success:
+                    self._deduct_custom_stars(price)
+
+            close_parent = get_java_field(sheet, "closeParentSheet")
+            def _dismiss():
+                try:
+                    if close_parent is not None and hasattr(close_parent, "run"):
+                        close_parent.run()
+                except Exception:
+                    pass
+                try:
+                    sheet.dismiss()
+                except Exception:
+                    pass
+            safe_run_on_ui_thread(_dismiss)
+            self.dismiss_all_gift_sheets()
+
+            param.setResult(None)
+            self.log(f"Local Premium gift ({months} mo, {price} stars, success={success}) in SendGiftSheet")
+        except Exception as e:
+            self.log(f"Error in before_buy_premium_tier: {e}")
+
+    def before_buy_premium_gift(self, param):
+        if not self.get_setting("intercept_send_gift_sheet", True):
+            return
+
+        try:
+            args = param.args
+            dialog_id = extract_long(args[0]) if len(args) > 0 else 0
+            if not dialog_id:
+                frag = get_last_fragment()
+                if frag is not None and hasattr(frag, "getDialogId"):
+                    dialog_id = extract_long(frag.getDialogId())
+
+            option = args[1] if len(args) > 1 else None
+            text = args[2] if len(args) > 2 else None
+            when_done = args[3] if len(args) > 3 else None
+
+            months = getattr(option, "months", 3) if option else 3
+            price = getattr(option, "amount", months * 350) if option else months * 350
+            account = get_selected_account()
+
+            success = False
+            if dialog_id:
+                success = self.send_local_premium_gift(account, dialog_id, months, text, price=price)
+                if success:
+                    self._deduct_custom_stars(price)
+
+            if when_done is not None:
+                def _finish():
+                    try:
+                        when_done.run(True, None)
+                    except Exception:
+                        try:
+                            from java.lang import Boolean
+                            when_done.run(Boolean.TRUE, None)
+                        except Exception:
+                            pass
+                safe_run_on_ui_thread(_finish)
+
+            self.dismiss_all_gift_sheets()
+            param.setResult(None)
+            self.log(f"Local Premium gift ({months} mo, {price} stars, success={success}) in buyPremiumGift")
+        except Exception as e:
+            self.log(f"Error in before_buy_premium_gift: {e}")
+
+    def before_perform_buy_pressed(self, param):
+        if not self.get_setting("intercept_send_gift_sheet", True):
+            return
+
+        try:
+            args = param.args
+            gift = args[0]
+            to_dialog_id = extract_long(args[1]) if len(args) > 1 else 0
+            if not to_dialog_id:
+                frag = get_last_fragment()
+                if frag is not None and hasattr(frag, "getDialogId"):
+                    to_dialog_id = extract_long(frag.getDialogId())
+
+            message = args[3] if len(args) > 3 else None
+            hide_my_name = bool(args[4]) if len(args) > 4 else False
+            sheet = args[5] if len(args) > 5 else None
+
+            price = self.get_gift_price(gift)
+            account = get_selected_account()
+
+            success = False
+            if to_dialog_id:
+                success = self.send_local_unique_gift(account, to_dialog_id, gift, message, hide_my_name, price=price)
+                if success:
+                    self._deduct_custom_stars(price)
+
+            if sheet is not None:
+                def _dismiss_sheet():
+                    try:
+                        sheet.dismiss()
+                    except Exception:
+                        pass
+                safe_run_on_ui_thread(_dismiss_sheet)
+
+            def _dismiss_parent():
+                try:
+                    parent = param.thisObject
+                    if parent is not None and hasattr(parent, "dismiss"):
+                        parent.dismiss()
+                except Exception:
+                    pass
+            safe_run_on_ui_thread(_dismiss_parent)
+
+            self.dismiss_all_gift_sheets()
+            param.setResult(None)
+            self.log(f"Local NFT gift intercepted in performBuyPressed ({price} stars, success={success})")
+        except Exception as e:
+            self.log(f"Error in before_perform_buy_pressed: {e}")
+
+    def before_buy_reselling_gift(self, param):
+        if not self.get_setting("intercept_send_gift_sheet", True):
+            return
+
+        try:
+            args = param.args
+            gift = args[0]
+            dialog_id = extract_long(args[2]) if len(args) > 2 else 0
+            if not dialog_id:
+                frag = get_last_fragment()
+                if frag is not None and hasattr(frag, "getDialogId"):
+                    dialog_id = extract_long(frag.getDialogId())
+
+            text = args[3] if len(args) > 3 else None
+            hide_name = bool(args[4]) if len(args) > 4 else False
+            when_done = args[5] if len(args) > 5 else None
+
+            price = self.get_gift_price(gift)
+            account = get_selected_account()
+
+            success = False
+            if dialog_id:
+                success = self.send_local_unique_gift(account, dialog_id, gift, text, hide_name, price=price)
+                if success:
+                    self._deduct_custom_stars(price)
+
+            if when_done is not None:
+                def _finish():
+                    try:
+                        when_done.run(True, None)
+                    except Exception:
+                        try:
+                            from java.lang import Boolean
+                            when_done.run(Boolean.TRUE, None)
+                        except Exception:
+                            pass
+                safe_run_on_ui_thread(_finish)
+
+            self.dismiss_all_gift_sheets()
+            param.setResult(None)
+            self.log(f"Local NFT gift sent via buyResellingGift ({price} stars, success={success})")
+        except Exception as e:
+            self.log(f"Error in before_buy_reselling_gift: {e}")
+
+    def before_get_reselling_gift_form(self, param):
+        if not self.get_setting("intercept_send_gift_sheet", True):
+            return
+
+        try:
+            args = param.args
+            gift = args[0]
+            to_dialog_id = extract_long(args[1]) if len(args) > 1 else 0
+            if not to_dialog_id:
+                frag = get_last_fragment()
+                if frag is not None and hasattr(frag, "getDialogId"):
+                    to_dialog_id = extract_long(frag.getDialogId())
+
+            callback = args[2] if len(args) > 2 else None
+
+            price = self.get_gift_price(gift)
+            account = get_selected_account()
+            default_msg = str(self.get_setting("gift_message", "С днем рождения!")).strip()
+
+            success = False
+            if to_dialog_id:
+                success = self.send_local_unique_gift(account, to_dialog_id, gift, default_msg, False, price=price)
+                if success:
+                    self._deduct_custom_stars(price)
+
+            if callback is not None:
+                try:
+                    from org.telegram.tgnet import TLRPC
+                    dummy_form = TLRPC.TL_payments_paymentFormStarGift()
+                    dummy_form.form_id = 1
+                    dummy_form.invoice = TLRPC.TL_invoice()
+                    callback.run(dummy_form, None)
+                except Exception:
+                    callback.run(None, None)
+
+            self.dismiss_all_gift_sheets()
+            param.setResult(None)
+            self.log(f"Intercepted getResellingGiftForm ({price} stars, success={success})")
+        except Exception as e:
+            self.log(f"Error in before_get_reselling_gift_form: {e}")
+
+    def before_do_transfer(self, param):
+        if not self.get_setting("intercept_send_gift_sheet", True):
+            return
+
+        try:
+            args = param.args
+            to_dialog_id = extract_long(args[0]) if len(args) > 0 else 0
+            if not to_dialog_id:
+                frag = get_last_fragment()
+                if frag is not None and hasattr(frag, "getDialogId"):
+                    to_dialog_id = extract_long(frag.getDialogId())
+
+            sheet = param.thisObject
+            gift = get_java_field(sheet, "gift")
+            if gift is None:
+                saved = get_java_field(sheet, "savedStarGift")
+                if saved is not None and hasattr(saved, "gift"):
+                    gift = saved.gift
+            if gift is None:
+                msg_obj = get_java_field(sheet, "messageObject")
+                if msg_obj is not None and hasattr(msg_obj, "messageOwner"):
+                    mo = msg_obj.messageOwner
+                    if mo is not None and hasattr(mo, "action") and hasattr(mo.action, "gift"):
+                        gift = mo.action.gift
+
+            account = get_selected_account()
+            if gift is None:
+                gift = self.get_unique_star_gift(account)
+
+            price = self.get_gift_price(gift)
+
+            success = False
+            if to_dialog_id:
+                success = self.send_local_unique_gift(account, to_dialog_id, gift, None, False, price=price)
+                if success:
+                    self._deduct_custom_stars(price)
+
+            callback = args[1] if len(args) > 1 else None
+            if callback is not None:
+                def _done():
+                    try:
+                        callback.run(None)
+                    except Exception:
+                        pass
+                safe_run_on_ui_thread(_done)
+
+            def _dismiss():
+                try:
+                    if sheet is not None and hasattr(sheet, "dismiss"):
+                        sheet.dismiss()
+                except Exception:
+                    pass
+            safe_run_on_ui_thread(_dismiss)
+            self.dismiss_all_gift_sheets()
+
+            param.setResult(None)
+            self.log(f"NFT gift transfer intercepted in doTransfer (dialog_id={to_dialog_id}, price={price}, success={success})")
+        except Exception as e:
+            self.log(f"Error in before_do_transfer: {e}")
+
+    # --- Хуки профиля (Деньги / GRAM) ---
+
+    def after_get_user_full(self, param):
+        """Отображает карточку Денег (GRAM) в профиле со стильным 3D дизайном и кастомным балансом."""
+        if not self.get_setting("enable_wallet_card", True):
+            return
+
+        try:
+            user_full = param.getResult()
+            if user_full is None:
+                return
+
+            from org.telegram.messenger import UserConfig
+            account = get_selected_account()
+            self_id = UserConfig.getInstance(account).getClientUserId()
+            user_id = getattr(user_full, "id", 0)
+            args = getattr(param, "args", None)
+            arg_uid = args[0] if args and len(args) > 0 else 0
+
+            # Применяем к профилю текущего пользователя
+            if user_id == self_id or arg_uid == self_id or user_id == 0 or arg_uid == 0:
+                gram_balance = self._get_custom_gram_balance()
+                if gram_balance >= 0:
+                    from org.telegram.tgnet.tl import TL_wallet
+
+                    card = getattr(user_full, "wallet_card", None)
+                    if card is None:
+                        card = TL_wallet.card()
+                        card.stickers = ArrayList()
+                        user_full.wallet_card = card
+                        user_full.flags2 |= (1 << 19)
+
+                    card.balance = int(round(gram_balance * 1_000_000_000))
+                    card.address = str(self.get_setting("custom_wallet_address", "UQCU-XOSZABACNVY2SQ9HBM1UURLUG2ZAPSMDNWB7CYABS2H")).strip()
+        except Exception as e:
+            self.log(f"Error in after_get_user_full: {e}")
+
+    # --- Команды чата ---
+
+    def on_send_message_hook(self, account: int, params: Any) -> HookResult:
+        if not self.get_setting("enable_chat_command", True):
+            return HookResult()
+
+        try:
+            text = getattr(params, "message", "") or ""
+            text = text.strip()
+
+            dialog_id = extract_long(getattr(params, "peer", 0))
+            if not dialog_id:
+                frag = get_last_fragment()
+                if frag is not None and hasattr(frag, "getDialogId"):
+                    dialog_id = extract_long(frag.getDialogId())
+
+            # Команда .gram или /gram
+            if text.startswith(".gram") or text.startswith("/gram"):
+                parts = text.split(maxsplit=2)
+                amount_gram = 0.498
+                comment = ""
+                if len(parts) > 1:
+                    try:
+                        amount_gram = float(parts[1].strip().replace(",", "."))
+                        comment = parts[2].strip() if len(parts) > 2 else ""
+                    except ValueError:
+                        comment = " ".join(parts[1:]).strip()
+
+                if dialog_id:
+                    nanograms = int(round(amount_gram * 1_000_000_000))
+                    success = self.send_local_gram_transfer(account, dialog_id, nanograms, comment)
+                    self.log(f"Local GRAM transfer ({amount_gram} GRAM, success={success}) via chat command")
+
+                return HookResult(strategy=HookStrategy.CANCEL)
+
+            # Команда .premium или /premium
+            elif text.startswith(".premium") or text.startswith("/premium"):
+                parts = text.split(maxsplit=2)
+                months = 3
+                gift_message = ""
+                if len(parts) > 1:
+                    try:
+                        months = int(parts[1].strip())
+                        if months not in (1, 3, 6, 12, 24):
+                            months = 3
+                        gift_message = parts[2].strip() if len(parts) > 2 else ""
+                    except ValueError:
+                        gift_message = " ".join(parts[1:]).strip()
+
+                if not gift_message:
+                    gift_message = str(self.get_setting("gift_message", "Дарю подписку Telegram Premium!")).strip()
+
+                if dialog_id:
+                    price = months * 350
+                    success = self.send_local_premium_gift(account, dialog_id, months, gift_message, price=price)
+                    if success:
+                        self._deduct_custom_stars(price)
+                    self.log(f"Local Premium gift ({months} mo, {price} stars, success={success}) via chat command")
+
+                return HookResult(strategy=HookStrategy.CANCEL)
+
+            # Команда .nft или /nft
+            elif text.startswith(".nft") or text.startswith("/nft"):
+                prefix_len = 4
+                gift_message = text[prefix_len:].strip()
+                if not gift_message:
+                    gift_message = str(self.get_setting("gift_message", "С днем рождения!")).strip()
+
+                if dialog_id:
+                    gift = self.get_unique_star_gift(account)
+                    anonymous = self.get_setting("anonymous", False) or self.get_setting("hide_my_name", False)
+                    price = self.get_gift_price(gift)
+                    success = False
+                    if gift is not None:
+                        success = self.send_local_unique_gift(account, dialog_id, gift, gift_message, anonymous, price=price)
+                    else:
+                        fallback = self.get_star_gift(account)
+                        success = self.send_local_gift(account, dialog_id, fallback, gift_message, anonymous, price=price)
+                    if success:
+                        self._deduct_custom_stars(price)
+                    self.log(f"Local NFT gift ({price} stars, success={success}) via chat command")
+
+                return HookResult(strategy=HookStrategy.CANCEL)
+
+            # Команда .gift или /gift
+            elif text.startswith(".gift") or text.startswith("/gift"):
+                parts = text.split(maxsplit=1)
+                gift_message = parts[1].strip() if len(parts) > 1 else ""
+                if not gift_message:
+                    gift_message = str(self.get_setting("gift_message", "С днем рождения!")).strip()
+
+                if dialog_id:
+                    gift = self.get_star_gift(account)
+                    price = self.get_gift_price(gift)
+                    anonymous = self.get_setting("anonymous", False) or self.get_setting("hide_my_name", False)
+                    success = self.send_local_gift(account, dialog_id, gift, gift_message, anonymous, price=price)
+                    if success:
+                        self._deduct_custom_stars(price)
+                    self.log(f"Local star gift ({price} stars, success={success}) via chat command")
+
+                return HookResult(strategy=HookStrategy.CANCEL)
+        except Exception as e:
+            self.log(f"Error in on_send_message_hook: {e}")
+
+        return HookResult()
+
+    # --- Меню чата ---
+
+    def on_chat_menu_gift_click(self, data: dict):
+        dialog_id = extract_long(data.get("dialog_id", 0))
+        if not dialog_id:
+            frag = get_last_fragment()
+            if frag is not None and hasattr(frag, "getDialogId"):
+                dialog_id = extract_long(frag.getDialogId())
+        if not dialog_id:
+            return
+
+        def _open_sheet():
+            try:
+                from org.telegram.ui.Gifts import SendGiftSheet
+                fragment = get_last_fragment()
+                if fragment is None:
+                    return
+
+                context = fragment.getContext()
+                account = fragment.getCurrentAccount()
+                resources_provider = fragment.getResourceProvider()
+
+                sheet = SendGiftSheet(context, account, dialog_id, resources_provider, None)
+                fragment.showDialog(sheet)
+            except Exception as e:
+                self.log(f"Error opening SendGiftSheet: {e}")
+
+        safe_run_on_ui_thread(_open_sheet)
+
+    def on_chat_menu_gram_click(self, data: dict):
+        dialog_id = extract_long(data.get("dialog_id", 0))
+        if not dialog_id:
+            frag = get_last_fragment()
+            if frag is not None and hasattr(frag, "getDialogId"):
+                dialog_id = extract_long(frag.getDialogId())
+        if not dialog_id:
+            return
+
+        account = get_selected_account()
+        gram_amount = self._get_custom_gram_balance()
+        if gram_amount <= 0:
+            gram_amount = 0.498
+        nanograms = int(round(min(gram_amount, 10.0) * 1_000_000_000))
+        self.send_local_gram_transfer(account, dialog_id, nanograms, "Перевод GRAM")
+
+    # --- Получение объектов подарков ---
+
+    def get_star_gift(self, account: int) -> Optional[Any]:
+        try:
+            from org.telegram.ui.Stars import StarsController
+            sc = StarsController.getInstance(account)
+            if sc.gifts and not sc.gifts.isEmpty():
+                mode = self.get_setting("gift_selection_mode", 0)
+                if mode == 1:
+                    return sc.gifts.get(0)
+                else:
+                    import random
+                    size = sc.gifts.size()
+                    idx = random.randint(0, size - 1)
+                    return sc.gifts.get(idx)
+        except Exception as e:
+            self.log(f"Error getting star gift from catalogue: {e}")
+
+        try:
+            from org.telegram.tgnet.tl import TL_stars
+            from org.telegram.tgnet import TLRPC
+
+            fallback = TL_stars.TL_starGift()
+            fallback.id = 1
+            fallback.stars = 25
+            fallback.title = "Подарок"
+            fallback.sticker = TLRPC.TL_document()
+            fallback.sticker.id = 1
+            fallback.sticker.file_reference = b""
+            fallback.sticker.mime_type = "application/x-tgsticker"
+            fallback.sticker.attributes = ArrayList()
+            fallback.sticker.thumbs = ArrayList()
+            fallback.sticker.video_thumbs = ArrayList()
+            return fallback
+        except Exception as e:
+            self.log(f"Error creating fallback gift: {e}")
+            return None
+
+    def get_unique_star_gift(self, account: int) -> Optional[Any]:
+        try:
+            from org.telegram.ui.Stars import StarsController
+            sc = StarsController.getInstance(account)
+            if hasattr(sc, "uniqueGifts") and sc.uniqueGifts and not sc.uniqueGifts.isEmpty():
+                import random
+                idx = random.randint(0, sc.uniqueGifts.size() - 1)
+                return sc.uniqueGifts.get(idx)
+        except Exception:
+            pass
+
+        try:
+            from org.telegram.tgnet.tl import TL_stars
+            from org.telegram.tgnet import TLRPC
+
+            unique_gift = TL_stars.TL_starGiftUnique()
+            unique_gift.id = 999999
+            unique_gift.title = "Extera Limited"
+            unique_gift.slug = "extera-limited"
+            unique_gift.num = 1
+            unique_gift.availability_total = 100
+            unique_gift.availability_issued = 1
+            unique_gift.owner_name = "@ka1zen_official"
+            unique_gift.attributes = ArrayList()
+            unique_gift.model = TLRPC.TL_document()
+            unique_gift.model.id = 54321
+            unique_gift.model.file_reference = b""
+            unique_gift.model.mime_type = "application/x-tgsticker"
+            unique_gift.model.attributes = ArrayList()
+            unique_gift.model.thumbs = ArrayList()
+            unique_gift.model.video_thumbs = ArrayList()
+            return unique_gift
+        except Exception as e:
+            self.log(f"Error creating unique gift: {e}")
+            return None
+
+    # --- Создание локальных сообщений в чате ---
+
+    def send_local_gift(self, account: int, dialog_id: int, gift: Any = None, text_obj: Any = None, anonymous: bool = False, upgrade: Optional[bool] = None, price: int = 0) -> bool:
+        """Создаёт и добавляет локальное сервисное сообщение с обычным подарком."""
+        try:
+            from org.telegram.tgnet import TLRPC
+            from org.telegram.messenger import (
+                MessagesController,
+                MessagesStorage,
+                UserConfig,
+                ConnectionsManager,
+                MessageObject,
+                NotificationCenter
+            )
+
+            dialog_id = extract_long(dialog_id)
+            if not dialog_id:
+                self.log("send_local_gift: dialog_id is 0, aborting")
+                return False
+
+            user_config = UserConfig.getInstance(account)
+            messages_controller = MessagesController.getInstance(account)
+            messages_storage = MessagesStorage.getInstance(account)
+            connections_manager = ConnectionsManager.getInstance(account)
+            notification_center = NotificationCenter.getInstance(account)
+            self_id = user_config.getClientUserId()
+
+            if upgrade is None:
+                upgrade = bool(self.get_setting("allow_upgrade", True))
+
+            display_stars = price if price > 0 else getattr(gift, "stars", 25)
+
+            final_gift = gift
+            if final_gift is None:
+                final_gift = self.get_star_gift(account)
+
+            if final_gift is not None and hasattr(final_gift, "stars") and display_stars > 0:
+                try:
+                    final_gift.stars = display_stars
+                except Exception:
+                    pass
+
+            current_time = connections_manager.getCurrentTime()
+            peer = messages_controller.getPeer(dialog_id)
+            self_user = messages_controller.getUser(self_id)
+
+            msg_obj = None
+            if text_obj is not None:
+                if isinstance(text_obj, str):
+                    if text_obj.strip():
+                        msg_obj = TLRPC.TL_textWithEntities()
+                        msg_obj.text = text_obj.strip()
+                        msg_obj.entities = ArrayList()
+                elif hasattr(text_obj, "text"):
+                    msg_obj = text_obj
+
+            action = TLRPC.TL_messageActionStarGift()
+            action.gift = final_gift
+            action.refunded = False
+            action.flags = 0
+
+            if anonymous:
+                action.flags |= 1  # FLAG_0 = name_hidden
+                action.name_hidden = True
+
+            if not anonymous and self_user is not None:
+                action.flags |= (1 << 11)  # FLAG_11 = from_id
+                action.from_id = messages_controller.getPeer(self_id)
+
+            if peer is not None:
+                action.flags |= (1 << 12)  # FLAG_12 = peer
+                action.peer = peer
+                action.saved_id = 0
+                try:
+                    action.to_id = peer
+                    action.flags |= (1 << 18)
+                except Exception:
+                    pass
+
+            if msg_obj is not None:
+                action.flags |= (1 << 1)  # FLAG_1 = message
+                action.message = msg_obj
+
+            if upgrade:
+                action.flags |= (1 << 10)  # FLAG_10 = can_upgrade
+                action.can_upgrade = True
+
+            import random
+            message = TLRPC.TL_messageService()
+            message.local_id = message.id = user_config.getNewMessageId()
+            message.random_id = random.randint(1, 0x7FFFFFFFFFFFFFFF)
+            message.dialog_id = dialog_id
+            message.peer_id = peer
+            message.from_id = messages_controller.getPeer(self_id)
+            message.date = current_time
+            message.action = action
+            message.flags = 256  # MESSAGE_FLAG_HAS_FROM_ID
+            message.out = True
+            message.unread = False
+            message.send_state = 0  # MESSAGE_SEND_STATE_SENT
+
+            user_config.saveConfig(False)
+
+            try:
+                msg_object = MessageObject(account, message, False, True)
+            except Exception:
+                try:
+                    users_map = messages_controller.getUsers()
+                    chats_map = messages_controller.getChats()
+                    msg_object = MessageObject(account, message, users_map, chats_map, True, False)
+                except Exception:
+                    msg_object = MessageObject(account, message, True, False)
+            msg_object.setType()
+            msg_object.wasJustSent = True
+
+            messages_list = ArrayList()
+            messages_list.add(message)
+
+            messages_storage.putMessages(messages_list, False, True, False, 0, 0, 0)
+
+            message_objects = ArrayList()
+            message_objects.add(msg_object)
+
+            def _update_ui():
+                try:
+                    from java.lang import Long as JavaLong, Boolean as JavaBoolean, Integer as JavaInteger
+                    j_did = JavaLong(dialog_id)
+                    messages_controller.updateInterfaceWithMessages(dialog_id, message_objects, 0)
+                    notification_center.postNotificationName(
+                        NotificationCenter.didReceiveNewMessages,
+                        j_did,
+                        message_objects,
+                        JavaBoolean(False),
+                        JavaInteger(0)
+                    )
+                    notification_center.postNotificationName(NotificationCenter.dialogsNeedReload)
+                    notification_center.postNotificationName(
+                        NotificationCenter.updateInterfaces,
+                        MessagesController.UPDATE_MASK_ALL
+                    )
+                    frag = get_last_fragment()
+                    if frag is not None:
+                        if hasattr(frag, "scrollToLastMessage"):
+                            try:
+                                frag.scrollToLastMessage(True, False)
+                            except Exception:
+                                pass
+                        if hasattr(frag, "chatAdapter") and frag.chatAdapter is not None:
+                            try:
+                                frag.chatAdapter.notifyDataSetChanged(False)
+                            except Exception:
+                                pass
+                        elif frag.__class__.__name__ == "ProfileActivity":
+                            try:
+                                from android.os import Bundle
+                                from org.telegram.ui import ChatActivity
+                                layout = frag.getParentLayout()
+                                if layout is not None:
+                                    args = Bundle()
+                                    if dialog_id > 0:
+                                        args.putLong("user_id", int(dialog_id))
+                                    else:
+                                        args.putLong("chat_id", int(-dialog_id))
+                                    layout.presentFragment(ChatActivity(args), True)
+                            except Exception as e:
+                                self.log(f"Navigation to chat error: {e}")
+
+                    if self.get_setting("show_bulletin", True):
+                        self.show_gift_bulletin(account, f"Локальный подарок отправлен! (-{display_stars} ⭐)")
+                except Exception as e:
+                    self.log(f"UI update error: {e}")
+
+            safe_run_on_ui_thread(_update_ui)
+            self.log(f"Local star gift successfully created id={message.id} for dialog={dialog_id}")
+            return True
+        except Exception as e:
+            self.log(f"Error creating local star gift message: {e}")
+            return False
+
+    def send_local_unique_gift(self, account: int, dialog_id: int, gift: Any, message_obj: Any, hide_my_name: bool = False, upgrade: Optional[bool] = None, price: int = 100) -> bool:
+        """Создаёт и добавляет локальное сервисное сообщение с уникальным (NFT) подарком."""
+        try:
+            from org.telegram.tgnet import TLRPC
+            from org.telegram.messenger import (
+                MessagesController,
+                MessagesStorage,
+                UserConfig,
+                ConnectionsManager,
+                MessageObject,
+                NotificationCenter
+            )
+
+            dialog_id = extract_long(dialog_id)
+            if not dialog_id:
+                self.log("send_local_unique_gift: dialog_id is 0, aborting")
+                return False
+
+            user_config = UserConfig.getInstance(account)
+            messages_controller = MessagesController.getInstance(account)
+            messages_storage = MessagesStorage.getInstance(account)
+            connections_manager = ConnectionsManager.getInstance(account)
+            notification_center = NotificationCenter.getInstance(account)
+            self_id = user_config.getClientUserId()
+
+            if upgrade is None:
+                upgrade = bool(self.get_setting("allow_upgrade", True))
+            if not hide_my_name:
+                hide_my_name = bool(self.get_setting("hide_my_name", False))
+
+            current_time = connections_manager.getCurrentTime()
+            peer = messages_controller.getPeer(dialog_id)
+            self_user = messages_controller.getUser(self_id)
+
+            msg_obj = None
+            if message_obj is not None:
+                if isinstance(message_obj, str):
+                    if message_obj.strip():
+                        msg_obj = TLRPC.TL_textWithEntities()
+                        msg_obj.text = message_obj.strip()
+                        msg_obj.entities = ArrayList()
+                elif hasattr(message_obj, "text"):
+                    msg_obj = message_obj
+
+            action = TLRPC.TL_messageActionStarGiftUnique()
+            action.gift = gift
+            action.refunded = False
+            action.flags = 0
+            action.upgrade = bool(upgrade)
+            action.name_hidden = bool(hide_my_name)
+
+            if upgrade:
+                action.flags |= (1 << 0)
+
+            if hide_my_name:
+                action.flags |= (1 << 17)
+
+            if not hide_my_name and self_user is not None:
+                action.flags |= (1 << 6)
+                action.from_id = messages_controller.getPeer(self_id)
+
+            if peer is not None:
+                action.flags |= (1 << 7)
+                action.peer = peer
+                action.saved_id = 0
+                try:
+                    action.to_id = peer
+                    action.flags |= (1 << 18)
+                except Exception:
+                    pass
+
+            if msg_obj is not None:
+                action.flags |= (1 << 18)
+                action.message = msg_obj
+
+            import random
+            message = TLRPC.TL_messageService()
+            message.local_id = message.id = user_config.getNewMessageId()
+            message.random_id = random.randint(1, 0x7FFFFFFFFFFFFFFF)
+            message.dialog_id = dialog_id
+            message.peer_id = peer
+            message.from_id = messages_controller.getPeer(self_id)
+            message.date = current_time
+            message.action = action
+            message.flags = 256  # MESSAGE_FLAG_HAS_FROM_ID
+            message.out = True
+            message.unread = False
+            message.send_state = 0
+
+            user_config.saveConfig(False)
+
+            try:
+                msg_object = MessageObject(account, message, False, True)
+            except Exception:
+                try:
+                    users_map = messages_controller.getUsers()
+                    chats_map = messages_controller.getChats()
+                    msg_object = MessageObject(account, message, users_map, chats_map, True, False)
+                except Exception:
+                    msg_object = MessageObject(account, message, True, False)
+            msg_object.setType()
+            msg_object.wasJustSent = True
+
+            messages_list = ArrayList()
+            messages_list.add(message)
+
+            messages_storage.putMessages(messages_list, False, True, False, 0, 0, 0)
+
+            message_objects = ArrayList()
+            message_objects.add(msg_object)
+
+            def _update_ui():
+                try:
+                    from java.lang import Long as JavaLong, Boolean as JavaBoolean, Integer as JavaInteger
+                    j_did = JavaLong(dialog_id)
+                    messages_controller.updateInterfaceWithMessages(dialog_id, message_objects, 0)
+                    notification_center.postNotificationName(
+                        NotificationCenter.didReceiveNewMessages,
+                        j_did,
+                        message_objects,
+                        JavaBoolean(False),
+                        JavaInteger(0)
+                    )
+                    notification_center.postNotificationName(NotificationCenter.dialogsNeedReload)
+                    notification_center.postNotificationName(
+                        NotificationCenter.updateInterfaces,
+                        MessagesController.UPDATE_MASK_ALL
+                    )
+                    frag = get_last_fragment()
+                    if frag is not None:
+                        if hasattr(frag, "scrollToLastMessage"):
+                            try:
+                                frag.scrollToLastMessage(True, False)
+                            except Exception:
+                                pass
+                        if hasattr(frag, "chatAdapter") and frag.chatAdapter is not None:
+                            try:
+                                frag.chatAdapter.notifyDataSetChanged(False)
+                            except Exception:
+                                pass
+                        elif frag.__class__.__name__ == "ProfileActivity":
+                            try:
+                                from android.os import Bundle
+                                from org.telegram.ui import ChatActivity
+                                layout = frag.getParentLayout()
+                                if layout is not None:
+                                    args = Bundle()
+                                    if dialog_id > 0:
+                                        args.putLong("user_id", int(dialog_id))
+                                    else:
+                                        args.putLong("chat_id", int(-dialog_id))
+                                    layout.presentFragment(ChatActivity(args), True)
+                            except Exception as e:
+                                self.log(f"Navigation to chat error: {e}")
+
+                    if self.get_setting("show_bulletin", True):
+                        self.show_gift_bulletin(account, f"Локальный NFT подарок отправлен! (-{price} ⭐)")
+                except Exception as e:
+                    self.log(f"UI update error (NFT): {e}")
+
+            safe_run_on_ui_thread(_update_ui)
+            self.log(f"Local NFT gift successfully created id={message.id} for dialog={dialog_id}")
+            return True
+        except Exception as e:
+            self.log(f"Error creating local NFT gift message: {e}")
+            return False
+
+    def send_local_premium_gift(self, account: int, dialog_id: int, months: int = 3, text_obj: Any = None, price: int = 1000) -> bool:
+        """Создаёт и добавляет локальное сервисное сообщение с подарком Telegram Premium."""
+        try:
+            from org.telegram.tgnet import TLRPC
+            from org.telegram.messenger import (
+                MessagesController,
+                MessagesStorage,
+                UserConfig,
+                ConnectionsManager,
+                MessageObject,
+                NotificationCenter
+            )
+
+            dialog_id = extract_long(dialog_id)
+            if not dialog_id:
+                self.log("send_local_premium_gift: dialog_id is 0, aborting")
+                return False
+
+            user_config = UserConfig.getInstance(account)
+            messages_controller = MessagesController.getInstance(account)
+            messages_storage = MessagesStorage.getInstance(account)
+            connections_manager = ConnectionsManager.getInstance(account)
+            notification_center = NotificationCenter.getInstance(account)
+            self_id = user_config.getClientUserId()
+
+            current_time = connections_manager.getCurrentTime()
+            peer = messages_controller.getPeer(dialog_id)
+
+            msg_obj = None
+            if text_obj is not None:
+                if isinstance(text_obj, str):
+                    if text_obj.strip():
+                        msg_obj = TLRPC.TL_textWithEntities()
+                        msg_obj.text = text_obj.strip()
+                        msg_obj.entities = ArrayList()
+                elif hasattr(text_obj, "text"):
+                    msg_obj = text_obj
+
+            action = TLRPC.TL_messageActionGiftPremium()
+            action.currency = "XTR"
+            action.amount = price
+            action.months = months
+            action.days = months * 30
+            action.flags = 0
+
+            if msg_obj is not None:
+                action.flags |= 2  # FLAG_1 = message
+                action.message = msg_obj
+
+            import random
+            message = TLRPC.TL_messageService()
+            message.local_id = message.id = user_config.getNewMessageId()
+            message.random_id = random.randint(1, 0x7FFFFFFFFFFFFFFF)
+            message.dialog_id = dialog_id
+            message.peer_id = peer
+            message.from_id = messages_controller.getPeer(self_id)
+            message.date = current_time
+            message.action = action
+            message.flags = 256  # MESSAGE_FLAG_HAS_FROM_ID
+            message.out = True
+            message.unread = False
+            message.send_state = 0
+
+            user_config.saveConfig(False)
+
+            try:
+                msg_object = MessageObject(account, message, False, True)
+            except Exception:
+                try:
+                    users_map = messages_controller.getUsers()
+                    chats_map = messages_controller.getChats()
+                    msg_object = MessageObject(account, message, users_map, chats_map, True, False)
+                except Exception:
+                    msg_object = MessageObject(account, message, True, False)
+            msg_object.setType()
+            msg_object.wasJustSent = True
+
+            messages_list = ArrayList()
+            messages_list.add(message)
+
+            messages_storage.putMessages(messages_list, False, True, False, 0, 0, 0)
+
+            message_objects = ArrayList()
+            message_objects.add(msg_object)
+
+            def _update_ui():
+                try:
+                    from java.lang import Long as JavaLong, Boolean as JavaBoolean, Integer as JavaInteger
+                    j_did = JavaLong(dialog_id)
+                    messages_controller.updateInterfaceWithMessages(dialog_id, message_objects, 0)
+                    notification_center.postNotificationName(
+                        NotificationCenter.didReceiveNewMessages,
+                        j_did,
+                        message_objects,
+                        JavaBoolean(False),
+                        JavaInteger(0)
+                    )
+                    notification_center.postNotificationName(NotificationCenter.dialogsNeedReload)
+                    notification_center.postNotificationName(
+                        NotificationCenter.updateInterfaces,
+                        MessagesController.UPDATE_MASK_ALL
+                    )
+                    frag = get_last_fragment()
+                    if frag is not None:
+                        if hasattr(frag, "scrollToLastMessage"):
+                            try:
+                                frag.scrollToLastMessage(True, False)
+                            except Exception:
+                                pass
+                        if hasattr(frag, "chatAdapter") and frag.chatAdapter is not None:
+                            try:
+                                frag.chatAdapter.notifyDataSetChanged(False)
+                            except Exception:
+                                pass
+                        elif frag.__class__.__name__ == "ProfileActivity":
+                            try:
+                                from android.os import Bundle
+                                from org.telegram.ui import ChatActivity
+                                layout = frag.getParentLayout()
+                                if layout is not None:
+                                    args = Bundle()
+                                    if dialog_id > 0:
+                                        args.putLong("user_id", int(dialog_id))
+                                    else:
+                                        args.putLong("chat_id", int(-dialog_id))
+                                    layout.presentFragment(ChatActivity(args), True)
+                            except Exception as e:
+                                self.log(f"Navigation to chat error: {e}")
+
+                    if self.get_setting("show_bulletin", True):
+                        self.show_gift_bulletin(account, f"Локальная подписка Premium ({months} мес.) подарена! (-{price} ⭐)")
+                except Exception as e:
+                    self.log(f"UI update error (Premium): {e}")
+
+            safe_run_on_ui_thread(_update_ui)
+            self.log(f"Local Premium gift successfully created id={message.id} for dialog={dialog_id}")
+            return True
+        except Exception as e:
+            self.log(f"Error creating local Premium gift message: {e}")
+            return False
+
+    def send_local_gram_transfer(self, account: int, dialog_id: int, amount_nanograms: int, comment: str = "") -> bool:
+        """Создаёт и добавляет локальное сервисное сообщение с переводом GRAM (Деньги)."""
+        try:
+            from org.telegram.tgnet import TLRPC
+            from org.telegram.messenger import (
+                MessagesController,
+                MessagesStorage,
+                UserConfig,
+                ConnectionsManager,
+                MessageObject,
+                NotificationCenter
+            )
+
+            dialog_id = extract_long(dialog_id)
+            if not dialog_id:
+                self.log("send_local_gram_transfer: dialog_id is 0, aborting")
+                return False
+
+            user_config = UserConfig.getInstance(account)
+            messages_controller = MessagesController.getInstance(account)
+            messages_storage = MessagesStorage.getInstance(account)
+            connections_manager = ConnectionsManager.getInstance(account)
+            notification_center = NotificationCenter.getInstance(account)
+            self_id = user_config.getClientUserId()
+
+            current_time = connections_manager.getCurrentTime()
+            peer = messages_controller.getPeer(dialog_id)
+
+            action = TLRPC.TL_messageActionGramTransfer()
+            action.amount = amount_nanograms
+            action.peer_address = str(self.get_setting("custom_wallet_address", "UQCU-XOSZABACNVY2SQ9HBM1UURLUG2ZAPSMDNWB7CYABS2H")).strip()
+            action.transaction_id = ""
+            action.comment = comment.strip() if comment else None
+            action.comment_encrypted = False
+            action.comment_encrypted_preparing = False
+
+            import random
+            message = TLRPC.TL_messageService()
+            message.local_id = message.id = user_config.getNewMessageId()
+            message.random_id = random.randint(1, 0x7FFFFFFFFFFFFFFF)
+            message.dialog_id = dialog_id
+            message.peer_id = peer
+            message.from_id = messages_controller.getPeer(self_id)
+            message.date = current_time
+            message.action = action
+            message.flags = 256  # MESSAGE_FLAG_HAS_FROM_ID
+            message.out = True
+            message.unread = False
+            message.send_state = 0
+
+            user_config.saveConfig(False)
+
+            try:
+                msg_object = MessageObject(account, message, False, True)
+            except Exception:
+                try:
+                    users_map = messages_controller.getUsers()
+                    chats_map = messages_controller.getChats()
+                    msg_object = MessageObject(account, message, users_map, chats_map, True, False)
+                except Exception:
+                    msg_object = MessageObject(account, message, True, False)
+            msg_object.setType()
+            msg_object.wasJustSent = True
+
+            messages_list = ArrayList()
+            messages_list.add(message)
+
+            messages_storage.putMessages(messages_list, False, True, False, 0, 0, 0)
+
+            message_objects = ArrayList()
+            message_objects.add(msg_object)
+
+            def _update_ui():
+                try:
+                    from java.lang import Long as JavaLong, Boolean as JavaBoolean, Integer as JavaInteger
+                    j_did = JavaLong(dialog_id)
+                    messages_controller.updateInterfaceWithMessages(dialog_id, message_objects, 0)
+                    notification_center.postNotificationName(
+                        NotificationCenter.didReceiveNewMessages,
+                        j_did,
+                        message_objects,
+                        JavaBoolean(False),
+                        JavaInteger(0)
+                    )
+                    notification_center.postNotificationName(NotificationCenter.dialogsNeedReload)
+                    notification_center.postNotificationName(
+                        NotificationCenter.updateInterfaces,
+                        MessagesController.UPDATE_MASK_ALL
+                    )
+                    frag = get_last_fragment()
+                    if frag is not None:
+                        if hasattr(frag, "scrollToLastMessage"):
+                            try:
+                                frag.scrollToLastMessage(True, False)
+                            except Exception:
+                                pass
+                        if hasattr(frag, "chatAdapter") and frag.chatAdapter is not None:
+                            try:
+                                frag.chatAdapter.notifyDataSetChanged(False)
+                            except Exception:
+                                pass
+                        elif frag.__class__.__name__ == "ProfileActivity":
+                            try:
+                                from android.os import Bundle
+                                from org.telegram.ui import ChatActivity
+                                layout = frag.getParentLayout()
+                                if layout is not None:
+                                    args = Bundle()
+                                    if dialog_id > 0:
+                                        args.putLong("user_id", int(dialog_id))
+                                    else:
+                                        args.putLong("chat_id", int(-dialog_id))
+                                    layout.presentFragment(ChatActivity(args), True)
+                            except Exception as e:
+                                self.log(f"Navigation to chat error: {e}")
+
+                    grams_display = amount_nanograms / 1_000_000_000.0
+                    if self.get_setting("show_bulletin", True):
+                        self.show_gift_bulletin(account, f"Перевод {grams_display:g} GRAM отправлен!")
+                except Exception as e:
+                    self.log(f"UI update error (GRAM): {e}")
+
+            safe_run_on_ui_thread(_update_ui)
+
+            if self.get_setting("deduct_visual_gram", True):
+                grams_float = amount_nanograms / 1_000_000_000.0
+                self._deduct_custom_gram(grams_float)
+
+            self.log(f"Local GRAM transfer created id={message.id} for dialog={dialog_id}")
+            return True
+        except Exception as e:
+            self.log(f"Error creating local GRAM transfer message: {e}")
+            return False
+
+    def show_gift_bulletin(self, account: int, text: str):
+        try:
+            from org.telegram.ui.Components import BulletinFactory
+            fragment = get_last_fragment()
+            if fragment is not None:
+                bf = BulletinFactory.of(fragment)
+                bf.createSimpleBulletin("msg_gift", text).show()
+            else:
+                bf = BulletinFactory.global_()
+                bf.createSimpleBulletin("msg_gift", text).show()
+        except Exception:
+            pass

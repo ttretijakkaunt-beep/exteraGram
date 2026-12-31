@@ -1,7 +1,7 @@
 # exteraGram plugin: Magic Compliments ✨ by @ka1zen_official
-# Live typewriter compliments in Telegram chats with real-time animation.
-# Features a curated dictionary of 462 Russian adjective compliments (from "Ахуенная" to "Ясная"),
-# romantic phrase sets, comfortable reading pauses, and blinking typewriter cursor effects.
+# Aesthetic, clean typewriter compliments in Telegram chats.
+# Curated 462 Russian adjectives from "Ахуенная" to "Ясная".
+# Minimalist design without cluttered debug text, brackets, or glitchy blocks.
 
 import random
 import time
@@ -16,12 +16,12 @@ from ui.settings import Switch, Header, Divider, Input, Selector
 __id__ = "magic_compliments"
 __name__ = "Магические комплименты ✨"
 __description__ = (
-    "Живая печать комплиментов в чате с эффектом настоящей печатной машинки. "
-    "Огромная база из 462 отборных комплиментов, два режима (карусель или свиток), "
-    "живой курсор и настраиваемая скорость чтения."
+    "Эстетичная живая печать комплиментов по буквам в реальном времени. "
+    "Чистый минималистичный дизайн, 462 отборных комплимента, два режима: "
+    "быстрая карусель или построчный свиток."
 )
 __author__ = "@ka1zen_official"
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=13.0.0"
 __sdk_version__ = ">=1.4.0"
@@ -89,65 +89,22 @@ WORDS_462 = (
     "Эффектная", "Юморная", "Юная", "Ягодная", "Яркая", "Ясная"
 )
 
-# --- Дополнительные романтичные фразы ---
-
-PHRASES_DB = [
-    "В твоих глазах сияет целая вселенная ✨",
-    "Твоя улыбка способна согреть в самый холодный день ☀️",
-    "Рядом с тобой время словно замирает 💫",
-    "Ты — самое прекрасное и нежное чудо на свете 💖",
-    "Твой смех — моя самая любимая музыка 🎶",
-    "С тобой мир вокруг становится ярче, глубже и добрее 🌸",
-    "Ты делаешь моё сердце счастливее каждую секунду 💕",
-    "В тебе столько душевного света, что хватит на весь мир 🌟",
-    "Ты неповторима и изящна, как узор первой снежинки ❄️",
-    "Каждый момент рядом с тобой — это маленькая сказка ✨",
-    "Ты невероятно вдохновляешь быть лучше каждый день 🤍",
-    "Твоя нежность и забота лечат любые печали 🕊️",
-    "Ты выглядишь просто сногсшибательно в любую секунду 👑",
-    "Твоя грация и лёгкость движений просто завораживают 🌷",
-    "В твою искреннюю улыбку невозможно не влюбиться снова 😍",
-    "Твоя естественная красота обезоруживает без слов 🌺",
-    "Ты как тёплый мягкий плед и чашка какао в дождливый день ☕🍂",
-    "От одного твоего сообщения весь день становится праздником 💌",
-    "Ты настоящее солнышко, прогоняющее любые тучи ☀️",
-    "Если бы красота была преступлением, ты бы сидела пожизненно 🚔😏",
-    "Ты идеальна ровно на 101% из 100 возможных 💯",
-]
-
-EMOJIS = ["💖", "🌸", "✨", "💫", "🌷", "⭐", "🎀", "🕊️", "☕", "🌺", "👑", "🤍", "🌟", "🧸", "💕"]
-CURSORS = ["▍", "|", "✨", ""]
-READING_PRESETS = [2.2, 1.8, 1.2, 0.8]
+MARKERS = ["❤️", "✨", "•", ""]
+HEADERS = ["Ты самая:", "Ты у меня самая:", "Ты:", ""]
+FOOTERS = ["Люблю тебя ❤️", "Ты лучшая ✨", ""]
 
 
-def split_into_typewriter_steps(text: str, target_steps: int = 4) -> List[str]:
-    """Разбивает текст на прогрессивные шаги для эффекта живой печати машинки."""
-    words = text.strip().split()
-    if len(words) > 1:
-        # Многословная фраза: прогрессивно по словам
-        n = len(words)
-        steps = []
-        for i in range(1, target_steps):
-            idx = int(n * i / target_steps)
-            if idx > 0 and (not steps or idx > steps[-1]):
-                steps.append(idx)
-        res = [" ".join(words[:idx]) for idx in steps]
-        res.append(text)
-        return res
+def get_letter_steps(word: str) -> List[str]:
+    """Генерирует аккуратные шаги печати по буквам."""
+    n = len(word)
+    if n <= 4:
+        return [word[:2], word]
+    elif n <= 7:
+        return [word[:2], word[:4], word]
+    elif n <= 10:
+        return [word[:2], word[:5], word[:8], word]
     else:
-        # Одно слово: прогрессивно по слогам/буквам
-        w = words[0] if words else text
-        length = len(w)
-        if length <= 4:
-            return [w]
-        steps = []
-        step_count = min(target_steps, max(2, length // 3))
-        for i in range(1, step_count):
-            idx = int(length * i / step_count)
-            if idx > 0 and (not steps or idx > len(steps[-1])):
-                steps.append(w[:idx])
-        steps.append(w)
-        return steps
+        return [word[:3], word[:6], word[:10], word]
 
 
 class MagicComplimentsPlugin(BasePlugin):
@@ -192,157 +149,95 @@ class MagicComplimentsPlugin(BasePlugin):
                 text="Режим по умолчанию",
                 default=0,
                 items=[
-                    "Режим 1: Карусель (замена по одному слову)",
+                    "Режим 1: Карусель (замена на месте)",
                     "Режим 2: Построчный (свиток-список)"
                 ],
                 icon="msg_settings",
-            ),
-            Selector(
-                key="db_source",
-                text="Источник комплиментов",
-                default=0,
-                items=[
-                    "✨ База 462 слов (Ахуенная, Божественная, Волшебная...)",
-                    "🌸 Развёрнутые фразы (В твоих глазах сияет вселенная...)",
-                    "💫 Случайный микс (Слова + Фразы)"
-                ],
-                icon="msg_heart",
-            ),
-            Selector(
-                key="word_prefix",
-                text="Префикс для слов в Карусели",
-                default=0,
-                items=[
-                    "Ты у меня — [Слово]",
-                    "Ты самая — [Слово]",
-                    "Ты просто — [Слово]",
-                    "Без префикса (только комплимент)"
-                ],
             ),
             Input(
                 key="compliments_count",
                 text="Количество комплиментов",
                 default="12",
-                subtext="Сколько комплиментов генерировать за один запуск (от 3 до 30)",
+                subtext="Сколько слов выводить (по умолчанию 12)",
             ),
             Divider(),
-            Header("Скорость и эффект печати"),
+            Header("Оформление списка"),
             Selector(
-                key="speed_preset",
-                text="Время чтения комплимента",
-                default=1,
-                items=[
-                    "Спокойно и нежно (~2.2 сек)",
-                    "Оптимально (~1.8 сек)",
-                    "Динамично (~1.2 сек)",
-                    "Быстро (~0.8 сек)"
-                ],
-                icon="msg_schedule",
-            ),
-            Input(
-                key="step_delay",
-                text="Точная пауза чтения (сек)",
-                default="1.8",
-                subtext="Время показа каждого комплимента (рекомендуется 1.8 - 2.5 сек, чтобы успеть прочесть)",
-            ),
-            Selector(
-                key="typing_effect",
-                text="Эффект набора текста",
+                key="marker_style",
+                text="Маркер перед словами",
                 default=0,
                 items=[
-                    "Живая печатная машинка с курсором",
-                    "Плавный набор (по половинкам)",
-                    "Без набора (появляется сразу)"
+                    "❤️ Красное сердечко",
+                    "✨ Искорка",
+                    "• Минималистичная точка",
+                    "Без маркера (чистые слова)"
+                ],
+                icon="msg_heart",
+            ),
+            Selector(
+                key="header_style",
+                text="Заголовок финала",
+                default=0,
+                items=[
+                    "«Ты самая:»",
+                    "«Ты у меня самая:»",
+                    "«Ты:»",
+                    "Без заголовка"
                 ],
             ),
             Selector(
-                key="cursor_style",
-                text="Стиль курсора",
+                key="footer_style",
+                text="Подпись в финале",
                 default=0,
                 items=[
-                    "▍ (Классический прямоугольник)",
-                    "| (Тонкая черта)",
-                    "✨ (Искорка)",
-                    "Без курсора"
+                    "«Люблю тебя ❤️»",
+                    "«Ты лучшая ✨»",
+                    "Без подписи"
                 ],
             ),
             Divider(),
-            Header("Финальное оформление"),
+            Header("Скорость анимации"),
             Input(
-                key="carousel_title",
-                text="Заголовок финала (Карусель)",
-                default="💖 Ты у меня самая:",
-                subtext="Текст заголовка перед общим списком всех показанных слов",
-            ),
-            Input(
-                key="scroll_title",
-                text="Заголовок финала (Построчно)",
-                default="✨ Букет комплиментов для тебя:",
-                subtext="Текст заголовка перед построчным списком",
-            ),
-            Input(
-                key="final_phrase",
-                text="Финальная подпись",
-                default="💕 И ещё бесконечно много причин восхищаться тобой! ✨",
-                subtext="Фраза в самом конце общего списка комплиментов",
+                key="word_delay",
+                text="Пауза между комплиментами (сек)",
+                default="0.55",
+                subtext="Время показа каждого слова перед следующим (по умолчанию 0.55 сек)",
             ),
         ]
 
-    # --- Подбор комплиментов ---
-
-    def _get_pool(self) -> List[str]:
-        source_idx = self.get_setting("db_source", 0)
-        if source_idx == 1:
-            return list(PHRASES_DB)
-        elif source_idx == 2:
-            return list(WORDS_462) + list(PHRASES_DB)
-        return list(WORDS_462)
-
-    def _select_compliments(self, count: int) -> List[str]:
-        pool = self._get_pool()
+    def _select_words(self, count: int) -> List[str]:
+        pool = list(WORDS_462)
         random.shuffle(pool)
-        if count <= len(pool):
-            return pool[:count]
-        res = pool[:]
-        while len(res) < count:
-            extra = pool[:]
-            random.shuffle(extra)
-            res.extend(extra)
-        return res[:count]
+        return pool[:count]
 
-    def _get_cursor(self) -> str:
-        idx = self.get_setting("cursor_style", 0)
-        if 0 <= idx < len(CURSORS):
-            return CURSORS[idx]
-        return "▍"
+    def _get_marker(self) -> str:
+        idx = self.get_setting("marker_style", 0)
+        if 0 <= idx < len(MARKERS):
+            return MARKERS[idx]
+        return "❤️"
 
-    def _get_prefix(self) -> str:
-        p_idx = self.get_setting("word_prefix", 0)
-        if p_idx == 0:
-            return "Ты у меня — "
-        elif p_idx == 1:
-            return "Ты самая — "
-        elif p_idx == 2:
-            return "Ты просто — "
-        return ""
+    def _get_header(self) -> str:
+        idx = self.get_setting("header_style", 0)
+        if 0 <= idx < len(HEADERS):
+            return HEADERS[idx]
+        return "Ты самая:"
 
-    def _resolve_delay(self, override_delay: Optional[float] = None) -> float:
+    def _get_footer(self) -> str:
+        idx = self.get_setting("footer_style", 0)
+        if 0 <= idx < len(FOOTERS):
+            return FOOTERS[idx]
+        return "Люблю тебя ❤️"
+
+    def _get_delay(self, override_delay: Optional[float] = None) -> float:
         if override_delay is not None and override_delay > 0:
-            return max(0.4, min(5.0, override_delay))
-
+            return max(0.3, min(3.0, override_delay))
         try:
-            val = float(str(self.get_setting("step_delay", "1.8")).strip().replace(",", "."))
-            if 0.3 <= val <= 5.0:
+            val = float(str(self.get_setting("word_delay", "0.55")).strip().replace(",", "."))
+            if 0.2 <= val <= 4.0:
                 return val
         except Exception:
             pass
-
-        preset_idx = self.get_setting("speed_preset", 1)
-        if 0 <= preset_idx < len(READING_PRESETS):
-            return READING_PRESETS[preset_idx]
-        return 1.8
-
-    # --- Безопасное редактирование сообщения ---
+        return 0.55
 
     def _safe_edit(self, msg_obj: Any, text: str, account: int):
         try:
@@ -350,109 +245,82 @@ class MagicComplimentsPlugin(BasePlugin):
         except Exception as e:
             self.log(f"safe_edit error: {e}")
 
-    # --- Анимация Режима 1 (Карусель / Замена по очереди) ---
+    # --- Режим 1: Карусель (замена на месте) ---
 
-    def _run_carousel_animation(self, account: int, msg_obj: Any, count: int, read_delay: float):
-        compliments = self._select_compliments(count)
-        typing_effect = self.get_setting("typing_effect", 0)
-        cursor = self._get_cursor()
-        prefix = self._get_prefix()
-        header_title = str(self.get_setting("carousel_title", "💖 Ты у меня самая:")).strip()
-        final_phrase = str(self.get_setting("final_phrase", "💕 И ещё бесконечно много причин восхищаться тобой! ✨")).strip()
+    def _run_carousel(self, account: int, msg_obj: Any, count: int, delay: float):
+        words = self._select_words(count)
+        marker = self._get_marker()
+        header = self._get_header()
+        footer = self._get_footer()
 
-        for idx, comp in enumerate(compliments, 1):
-            emoji = EMOJIS[(idx - 1) % len(EMOJIS)]
-            is_phrase = " " in comp.strip()
-            item_prefix = "" if is_phrase else prefix
+        for word in words:
+            steps = get_letter_steps(word)
 
-            if typing_effect == 0:
-                # Живая печатная машинка по слогам/словам
-                steps = split_into_typewriter_steps(comp, target_steps=4)
-                for step_text in steps[:-1]:
-                    disp = f"✨ [{idx}/{count}] {item_prefix}{step_text}{cursor}".strip()
-                    self._safe_edit(msg_obj, disp, account)
-                    time.sleep(0.18)
+            # 1. Быстрая печать по буквам
+            for step in steps[:-1]:
+                self._safe_edit(msg_obj, step, account)
+                time.sleep(0.08)
 
-                # Полный комплимент без курсора
-                full = f"{emoji} [{idx}/{count}] {item_prefix}{comp}"
-                self._safe_edit(msg_obj, full, account)
-                time.sleep(read_delay)
+            # 2. Полное слово
+            full_word = f"{word} {marker}".strip() if marker else word
+            self._safe_edit(msg_obj, full_word, account)
+            time.sleep(delay)
 
-            elif typing_effect == 1:
-                # Набор по половинкам
-                half = max(2, len(comp) // 2)
-                disp = f"✨ [{idx}/{count}] {item_prefix}{comp[:half]}{cursor}".strip()
-                self._safe_edit(msg_obj, disp, account)
-                time.sleep(0.20)
+        # 3. Финал: чистый эстетичный список всех слов
+        list_lines = [f"{marker} {w}".strip() for w in words]
+        final_parts = []
+        if header:
+            final_parts.append(header)
+        final_parts.append("\n".join(list_lines))
+        if footer:
+            final_parts.append(footer)
 
-                full = f"{emoji} [{idx}/{count}] {item_prefix}{comp}"
-                self._safe_edit(msg_obj, full, account)
-                time.sleep(read_delay)
-
-            else:
-                full = f"{emoji} [{idx}/{count}] {item_prefix}{comp}"
-                self._safe_edit(msg_obj, full, account)
-                time.sleep(read_delay)
-
-        # Финальный шаг: вывод всех комплиментов сразу
-        final_lines = [header_title, ""]
-        for i, comp in enumerate(compliments, 1):
-            bullet = EMOJIS[(i - 1) % len(EMOJIS)]
-            final_lines.append(f"{bullet} {i}. {comp}")
-        if final_phrase:
-            final_lines.extend(["", final_phrase])
-
-        final_text = "\n".join(final_lines)
+        final_text = "\n\n".join(final_parts)
         self._safe_edit(msg_obj, final_text, account)
-        self.log(f"Carousel compliments finished ({count} items)")
+        self.log(f"Clean carousel finished ({count} words)")
 
-    # --- Анимация Режима 2 (Построчный свиток / Накопительный) ---
+    # --- Режим 2: Построчный свиток (строка за строкой) ---
 
-    def _run_scroll_animation(self, account: int, msg_obj: Any, count: int, read_delay: float):
-        compliments = self._select_compliments(count)
-        typing_effect = self.get_setting("typing_effect", 0)
-        cursor = self._get_cursor()
-        scroll_title = str(self.get_setting("scroll_title", "✨ Букет комплиментов для тебя:")).strip()
-        final_phrase = str(self.get_setting("final_phrase", "💕 И ещё бесконечно много причин восхищаться тобой! ✨")).strip()
+    def _run_scroll(self, account: int, msg_obj: Any, count: int, delay: float):
+        words = self._select_words(count)
+        marker = self._get_marker()
+        header = self._get_header()
+        footer = self._get_footer()
 
         accumulated = []
 
-        for idx, comp in enumerate(compliments, 1):
-            emoji = EMOJIS[(idx - 1) % len(EMOJIS)]
-            bullet = f"{emoji} {idx}."
+        for word in words:
+            steps = get_letter_steps(word)
+            prefix = "\n".join(accumulated) + "\n" if accumulated else ""
 
-            prev_text = (scroll_title + "\n\n" + "\n".join(accumulated) + "\n") if accumulated else (scroll_title + "\n\n")
+            # 1. Быстрая печать текущей строки
+            for step in steps[:-1]:
+                line_preview = f"{marker} {step}".strip() if marker else step
+                self._safe_edit(msg_obj, prefix + line_preview, account)
+                time.sleep(0.08)
 
-            if typing_effect == 0:
-                steps = split_into_typewriter_steps(comp, target_steps=3)
-                for step_text in steps[:-1]:
-                    part = f"{prev_text}{bullet} {step_text}{cursor}".strip()
-                    self._safe_edit(msg_obj, part, account)
-                    time.sleep(0.18)
-            elif typing_effect == 1:
-                half = max(2, len(comp) // 2)
-                part = f"{prev_text}{bullet} {comp[:half]}{cursor}".strip()
-                self._safe_edit(msg_obj, part, account)
-                time.sleep(0.18)
-
-            full_line = f"{bullet} {comp}"
+            # 2. Фиксация полной строки
+            full_line = f"{marker} {word}".strip() if marker else word
             accumulated.append(full_line)
-            current_total = scroll_title + "\n\n" + "\n".join(accumulated)
-            self._safe_edit(msg_obj, current_total, account)
-            time.sleep(read_delay)
+            self._safe_edit(msg_obj, "\n".join(accumulated), account)
+            time.sleep(delay)
 
-        # Финальный шаг: добавление завершающей фразы
-        if final_phrase:
-            final_total = scroll_title + "\n\n" + "\n".join(accumulated) + f"\n\n{final_phrase}"
-            self._safe_edit(msg_obj, final_total, account)
+        # 3. Финал с заголовком и подписью
+        final_parts = []
+        if header:
+            final_parts.append(header)
+        final_parts.append("\n".join(accumulated))
+        if footer:
+            final_parts.append(footer)
 
-        self.log(f"Scroll compliments finished ({count} items)")
+        final_text = "\n\n".join(final_parts)
+        self._safe_edit(msg_obj, final_text, account)
+        self.log(f"Clean scroll finished ({count} words)")
 
-    # --- Фоновый поток анимации ---
+    # --- Фоновый поток ---
 
     def _start_animation_thread(self, account: int, dialog_id: int, mode: int, count: int, override_delay: Optional[float] = None):
         def _worker():
-            # 1. Ждём регистрации отправленного сообщения
             time.sleep(0.25)
             msg_obj = None
 
@@ -464,7 +332,7 @@ class MagicComplimentsPlugin(BasePlugin):
                             m = frag.messages.get(i)
                             if m is not None and m.isOut():
                                 txt = str(m.messageOwner.message or "")
-                                if "✨" in txt or "💖" in txt:
+                                if "❤️" in txt or "✨" in txt:
                                     msg_obj = m
                                     break
                     except Exception:
@@ -491,24 +359,21 @@ class MagicComplimentsPlugin(BasePlugin):
                 self.log("Could not locate outgoing start message for compliments")
                 return
 
-            # 2. Ждём подтверждения сервером (getId() > 0)
             for _ in range(20):
                 if msg_obj.getId() > 0 and not msg_obj.isSending():
                     break
                 time.sleep(0.1)
 
-            # 3. Вычисляем комфортное время показа
-            delay = self._resolve_delay(override_delay)
+            delay = self._get_delay(override_delay)
 
-            # 4. Запускаем выбранный режим
             if mode == 1:
-                self._run_carousel_animation(account, msg_obj, count, delay)
+                self._run_carousel(account, msg_obj, count, delay)
             else:
-                self._run_scroll_animation(account, msg_obj, count, delay)
+                self._run_scroll(account, msg_obj, count, delay)
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    # --- Хук отправки сообщений (.comp / .комплимент) ---
+    # --- Хук отправки сообщений ---
 
     def on_send_message_hook(self, account: int, params: Any) -> HookResult:
         if not self.get_setting("enabled", True):
@@ -542,14 +407,7 @@ class MagicComplimentsPlugin(BasePlugin):
             override_delay = None
 
             for arg in parts[1:]:
-                lower_arg = arg.lower()
-                if lower_arg in ("slow", "медленно"):
-                    override_delay = 2.5
-                elif lower_arg in ("fast", "быстро"):
-                    override_delay = 1.0
-                elif lower_arg in ("normal", "нормально"):
-                    override_delay = 1.8
-                elif arg in ("1", "2") and mode == (1 if default_mode_setting == 0 else 2):
+                if arg in ("1", "2") and mode == (1 if default_mode_setting == 0 else 2):
                     mode = int(arg)
                 else:
                     try:
@@ -567,19 +425,16 @@ class MagicComplimentsPlugin(BasePlugin):
             count = max(3, min(30, count))
             dialog_id = getattr(params, "peer", 0)
 
-            # Заменяем сообщение на начальный маячок ✨
-            params.message = "✨"
+            # Чистый маячок сердечко
+            params.message = "❤️"
 
-            # Запускаем фоновую анимацию
             self._start_animation_thread(account, dialog_id, mode, count, override_delay)
-            self.log(f"Started compliments animation (mode={mode}, count={count}, delay={override_delay}, dialog={dialog_id})")
-
             return HookResult(strategy=HookStrategy.MODIFY, params=params)
         except Exception as e:
             self.log(f"Error in on_send_message_hook: {e}")
             return HookResult()
 
-    # --- Пункты меню чата (3 точки) ---
+    # --- Пункты меню чата ---
 
     def on_menu_comp_mode1_click(self, data: dict):
         self._trigger_from_menu(data, mode=1)
@@ -603,5 +458,5 @@ class MagicComplimentsPlugin(BasePlugin):
             count = 12
 
         from client_utils import send_text
-        send_text(dialog_id, "✨", account=account)
+        send_text(dialog_id, "❤️", account=account)
         self._start_animation_thread(account, dialog_id, mode, count)

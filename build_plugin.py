@@ -254,15 +254,27 @@ for _tmp in ("{v_imp}", "{v_b64}", "{v_zdec}", "{v_zcrc}", "{v_ldec}", "{v_mld}"
 def build():
     plain_mode = "--plain" in sys.argv
 
-    if not os.path.exists(SOURCE_FILE):
-        print(f"Error: {SOURCE_FILE} not found!")
+    source_file = SOURCE_FILE
+    output_file = OUTPUT_FILE
+
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    if len(args) >= 1:
+        source_file = args[0]
+    if len(args) >= 2:
+        output_file = args[1]
+    elif len(args) == 1:
+        output_file = os.path.splitext(source_file)[0] + ".plugin"
+
+    if not os.path.exists(source_file):
+        print(f"Error: {source_file} not found!")
         sys.exit(1)
 
-    with open(SOURCE_FILE, "r", encoding="utf-8") as f:
+    with open(source_file, "r", encoding="utf-8") as f:
         source_code = f.read()
 
     meta_lines, meta_dict = extract_metadata_and_body(source_code)
     version = meta_dict.get("__version__", "1.0.0")
+    expected_id = meta_dict.get("__id__", "")
 
     if plain_mode:
         output_content = source_code
@@ -271,11 +283,12 @@ def build():
         output_content = deep_obfuscate(source_code, meta_lines)
         mode_label = "DEEP OBFUSCATION v4.0 (AST String Bank + Dual Compression + Chaotic PRNG Cipher + Import Evasion + Anti-Hook)"
 
-    with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
+    with open(output_file, "w", encoding="utf-8") as f:
         f.write(output_content)
 
-    if os.path.exists(os.path.dirname(SYNC_TARGET)):
-        shutil.copyfile(OUTPUT_FILE, SYNC_TARGET)
+    if source_file == SOURCE_FILE and os.path.exists(os.path.dirname(SYNC_TARGET)):
+        shutil.copyfile(output_file, SYNC_TARGET)
+        print(f"Synced:   {SYNC_TARGET}")
 
     # Verification:
     # 1. AST syntax check
@@ -284,16 +297,15 @@ def build():
     # 2. Metadata check using exteraGram's own metadata_parser
     sys.path.insert(0, "plugins-pysdk/src")
     from extera_utils.metadata_parser import get_metadata
-    parsed_meta = get_metadata(OUTPUT_FILE)
-    assert parsed_meta.get("id") == "local_gifts", f"Metadata check failed: {parsed_meta}"
+    parsed_meta = get_metadata(output_file)
+    assert parsed_meta.get("id") == expected_id, f"Metadata check failed: {parsed_meta}"
     assert parsed_meta.get("version") == version, f"Version mismatch: {parsed_meta}"
 
     print(f"==================================================")
     print(f"Plugin:   {meta_dict.get('__name__')} (v{version})")
     print(f"Author:   {meta_dict.get('__author__')}")
     print(f"Mode:     {mode_label}")
-    print(f"Output:   {OUTPUT_FILE} ({len(output_content)} bytes)")
-    print(f"Synced:   {SYNC_TARGET}")
+    print(f"Output:   {output_file} ({len(output_content)} bytes)")
     print(f"Metadata: Verified with exteraGram SDK ({len(parsed_meta)} keys)")
     print(f"==================================================")
     print("Build completed successfully!")

@@ -228,24 +228,62 @@ class LocalGiftsPlugin(BasePlugin):
 
         safe_run_on_ui_thread(_notify_loaded, 500)
 
+        # Автоматическая очистка базы данных от повреждённых локальных сообщений
+        def _auto_recover():
+            self.clean_corrupted_messages()
+        safe_run_on_ui_thread(_auto_recover, 150)
+
         # Добавление пунктов в меню чата (3 точки)
         try:
             self.add_menu_item(MenuItemData(
                 menu_type=MenuItemType.CHAT_ACTION_MENU,
-                text="Отправить подарок (локально)",
+                text="🎁 Локальные подарки (Вкл/Выкл)",
+                item_id="toggle_local_gifts",
+                on_click=self.on_toggle_gifts_click,
+                icon="msg_gift",
+            ))
+            self.add_menu_item(MenuItemData(
+                menu_type=MenuItemType.CHAT_ACTION_MENU,
+                text="🧹 Удалить визуальные подарки",
+                item_id="clean_local_gifts",
+                on_click=self.on_clean_gifts_click,
+                icon="msg_delete",
+            ))
+            self.add_menu_item(MenuItemData(
+                menu_type=MenuItemType.CHAT_ACTION_MENU,
+                text="🎁 Отправить подарок (локально)",
                 item_id="send_local_gift",
                 on_click=self.on_chat_menu_gift_click,
                 icon="msg_gift",
             ))
             self.add_menu_item(MenuItemData(
                 menu_type=MenuItemType.CHAT_ACTION_MENU,
-                text="Отправить GRAM (локально)",
+                text="💎 Отправить GRAM (локально)",
                 item_id="send_local_gram",
                 on_click=self.on_chat_menu_gram_click,
                 icon="menu_wallet",
             ))
         except Exception as e:
-            self.log(f"Error adding menu items: {e}")
+            self.log(f"Error adding chat menu items: {e}")
+
+        # Добавление пунктов в меню профиля (3 точки)
+        try:
+            self.add_menu_item(MenuItemData(
+                menu_type=MenuItemType.PROFILE_ACTION_MENU,
+                text="🎁 Локальные подарки (Вкл/Выкл)",
+                item_id="profile_toggle_local_gifts",
+                on_click=self.on_toggle_gifts_click,
+                icon="msg_gift",
+            ))
+            self.add_menu_item(MenuItemData(
+                menu_type=MenuItemType.PROFILE_ACTION_MENU,
+                text="🧹 Удалить визуальные подарки",
+                item_id="profile_clean_local_gifts",
+                on_click=self.on_clean_gifts_click,
+                icon="msg_delete",
+            ))
+        except Exception as e:
+            self.log(f"Error adding profile menu items: {e}")
 
     def create_settings(self):
         return [
@@ -1184,6 +1222,134 @@ class LocalGiftsPlugin(BasePlugin):
 
         return HookResult()
 
+    # --- Очистка и управление визуальными подарками ---
+
+    def clean_corrupted_messages(self, dialog_id: int = 0):
+        """Очищает SQLite базу данных от повреждённых локальных сообщений с отрицательными id."""
+        try:
+            from org.telegram.messenger import MessagesStorage
+            for acc in range(4):
+                try:
+                    storage = MessagesStorage.getInstance(acc)
+                    if storage is None:
+                        continue
+                    db = storage.getDatabase()
+                    if db is None:
+                        continue
+
+                    def _run_sql(database=db):
+                        try:
+                            database.executeFast("DELETE FROM messages_v2 WHERE mid < 0").stepThis().dispose()
+                        except Exception:
+                            pass
+                        try:
+                            database.executeFast("DELETE FROM randoms_v2 WHERE mid < 0").stepThis().dispose()
+                        except Exception:
+                            pass
+                        try:
+                            database.executeFast("DELETE FROM messages_topics WHERE mid < 0").stepThis().dispose()
+                        except Exception:
+                            pass
+                        try:
+                            database.executeFast("UPDATE dialogs SET last_mid = (SELECT max(mid) FROM messages_v2 WHERE uid = dialogs.did AND mid > 0) WHERE last_mid < 0").stepThis().dispose()
+                        except Exception:
+                            pass
+
+                    q = storage.getStorageQueue()
+                    if q is not None:
+                        q.postRunnable(_run_sql)
+                    else:
+                        _run_sql()
+                except Exception:
+                    pass
+        except Exception as e:
+            self.log(f"Error in clean_corrupted_messages: {e}")
+
+    def on_clean_gifts_click(self, data: dict):
+        """Обработчик нажатия «Удалить визуальные подарки» в меню чата / профиля."""
+        dialog_id = extract_long(data.get("dialog_id", 0))
+        if not dialog_id:
+            frag = get_last_fragment()
+            if frag is not None and hasattr(frag, "getDialogId"):
+                dialog_id = extract_long(frag.getDialogId())
+
+        account = get_selected_account()
+
+        # 1. Очистка базы данных SQLite
+        self.clean_corrupted_messages(dialog_id)
+
+        # 2. Очистка UI и перезагрузка чата
+        def _clear_ui():
+            try:
+                from org.telegram.messenger import NotificationCenter, MessagesController
+                nc = NotificationCenter.getInstance(account)
+
+                frag = get_last_fragment()
+                if frag is not None:
+                    # Удаляем сообщения из ChatActivity
+                    if hasattr(frag, "messages") and frag.messages is not None:
+                        try:
+                            i = 0
+                            while i < frag.messages.size():
+                                m = frag.messages.get(i)
+                                is_local = False
+                                if m is not None:
+                                    if hasattr(m, "getId") and m.getId() < 0:
+                                        is_local = True
+                                    elif hasattr(m, "messageOwner") and m.messageOwner is not None and hasattr(m.messageOwner, "action") and m.messageOwner.action is not None:
+                                        act_name = m.messageOwner.action.__class__.__name__
+                                        if "StarGift" in act_name or "GramTransfer" in act_name or "GiftPremium" in act_name:
+                                            is_local = True
+                                if is_local:
+                                    frag.messages.remove(i)
+                                else:
+                                    i += 1
+
+                            if hasattr(frag, "messagesDict") and frag.messagesDict:
+                                for dict_idx in range(len(frag.messagesDict)):
+                                    d = frag.messagesDict[dict_idx]
+                                    if d is not None:
+                                        keys_to_remove = []
+                                        for k_i in range(d.size()):
+                                            key = d.keyAt(k_i)
+                                            if key < 0:
+                                                keys_to_remove.append(key)
+                                        for k in keys_to_remove:
+                                            d.remove(k)
+
+                            if hasattr(frag, "chatAdapter") and frag.chatAdapter is not None:
+                                frag.chatAdapter.notifyDataSetChanged(True)
+                        except Exception as e:
+                            self.log(f"Error clearing frag.messages: {e}")
+
+                    # Перезагружаем чат
+                    if hasattr(frag, "loadMessages"):
+                        try:
+                            frag.loadMessages(True)
+                        except Exception:
+                            pass
+
+                nc.postNotificationName(NotificationCenter.dialogsNeedReload)
+                nc.postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_ALL)
+
+                self.show_gift_bulletin(account, "Визуальные подарки удалены! Чат восстановлен.")
+            except Exception as e:
+                self.log(f"Error in on_clean_gifts_click: {e}")
+                self.show_gift_bulletin(account, f"Ошибка очистки: {e}", is_error=True)
+
+        safe_run_on_ui_thread(_clear_ui, 250)
+
+    def on_toggle_gifts_click(self, data: dict):
+        """Переключение включения / выключения локальных подарков прямо из 3 точек."""
+        current = bool(self.get_setting("intercept_send_gift_sheet", True))
+        new_val = not current
+        self.set_setting("intercept_send_gift_sheet", new_val)
+        account = get_selected_account()
+        if new_val:
+            self.show_gift_bulletin(account, "🎁 Локальные подарки ВКЛЮЧЕНЫ")
+        else:
+            self.show_gift_bulletin(account, "❌ Локальные подарки ВЫКЛЮЧЕНЫ")
+
     # --- Меню чата ---
 
     def on_chat_menu_gift_click(self, data: dict):
@@ -1315,7 +1481,6 @@ class LocalGiftsPlugin(BasePlugin):
             from org.telegram.tgnet import TLRPC
             from org.telegram.messenger import (
                 MessagesController,
-                MessagesStorage,
                 UserConfig,
                 MessageObject,
                 NotificationCenter
@@ -1326,7 +1491,6 @@ class LocalGiftsPlugin(BasePlugin):
 
             user_config = UserConfig.getInstance(account)
             messages_controller = MessagesController.getInstance(account)
-            messages_storage = MessagesStorage.getInstance(account)
             self_id = user_config.getClientUserId()
 
             try:
@@ -1350,17 +1514,8 @@ class LocalGiftsPlugin(BasePlugin):
             message.send_state = 0
             message.media = TLRPC.TL_messageMediaEmpty()
 
-            user_config.saveConfig(False)
-
             msg_object = MessageObject(account, message, True, False)
             msg_object.wasJustSent = False
-
-            messages_list = ArrayList()
-            messages_list.add(message)
-            messages_storage.putMessages(messages_list, False, True, False, 0, 0, 0)
-
-            message_objects = ArrayList()
-            message_objects.add(msg_object)
 
             def _push():
                 try:
@@ -1370,12 +1525,9 @@ class LocalGiftsPlugin(BasePlugin):
                             frag.messagesDict[0].put(message.id, msg_object)
                             frag.messages.add(0, msg_object)
                             if hasattr(frag, "chatAdapter") and frag.chatAdapter is not None:
-                                row = getattr(frag.chatAdapter, "messagesStartRow", 0)
-                                frag.chatAdapter.notifyItemInserted(row)
                                 frag.chatAdapter.notifyDataSetChanged(False)
                             if hasattr(frag, "scrollToLastMessage"):
                                 frag.scrollToLastMessage(True, False)
-                    messages_controller.updateInterfaceWithMessages(dialog_id, message_objects, 0)
                 except Exception:
                     pass
             safe_run_on_ui_thread(_push)
@@ -1388,7 +1540,6 @@ class LocalGiftsPlugin(BasePlugin):
             from org.telegram.tgnet import TLRPC
             from org.telegram.messenger import (
                 MessagesController,
-                MessagesStorage,
                 UserConfig,
                 MessageObject,
                 NotificationCenter
@@ -1402,7 +1553,6 @@ class LocalGiftsPlugin(BasePlugin):
 
             user_config = UserConfig.getInstance(account)
             messages_controller = MessagesController.getInstance(account)
-            messages_storage = MessagesStorage.getInstance(account)
             notification_center = NotificationCenter.getInstance(account)
             self_id = user_config.getClientUserId()
 
@@ -1453,15 +1603,21 @@ class LocalGiftsPlugin(BasePlugin):
                 action.flags |= (1 << 11)  # FLAG_11 = from_id
                 action.from_id = messages_controller.getPeer(self_id)
 
-            if peer is not None:
-                action.flags |= (1 << 12)  # FLAG_12 = peer
-                action.peer = peer
-                action.saved_id = 0
-                try:
-                    action.to_id = peer
-                    action.flags |= (1 << 18)
-                except Exception:
-                    pass
+            # Корректная настройка peer / to_id
+            if dialog_id < 0:
+                # Канал / супергруппа
+                if peer is not None:
+                    action.flags |= (1 << 12)  # FLAG_12 = peer
+                    action.peer = peer
+                    action.saved_id = 0
+            else:
+                # Личный чат с пользователем: peer НЕ устанавливается чтобы isForChannel был False
+                if peer is not None:
+                    try:
+                        action.to_id = peer
+                        action.flags |= (1 << 18)
+                    except Exception:
+                        pass
 
             if msg_obj is not None:
                 action.flags |= (1 << 1)  # FLAG_1 = message
@@ -1483,7 +1639,7 @@ class LocalGiftsPlugin(BasePlugin):
             message.flags = 256  # MESSAGE_FLAG_HAS_FROM_ID
             message.out = True
             message.unread = False
-            message.send_state = 0  # MESSAGE_SEND_STATE_SENT
+            message.send_state = 0
 
             user_config.saveConfig(False)
 
@@ -1499,38 +1655,24 @@ class LocalGiftsPlugin(BasePlugin):
             msg_object.setType()
             msg_object.wasJustSent = False
 
-            messages_list = ArrayList()
-            messages_list.add(message)
-
-            messages_storage.putMessages(messages_list, False, True, False, 0, 0, 0)
-
             message_objects = ArrayList()
             message_objects.add(msg_object)
 
             def _update_ui():
                 try:
                     frag = get_last_fragment()
+                    in_chat = False
                     if frag is not None:
-                        # Прямая вставка в открытый чат
                         if hasattr(frag, "messages") and hasattr(frag, "messagesDict"):
                             try:
                                 if frag.messagesDict[0].indexOfKey(message.id) < 0:
                                     frag.messagesDict[0].put(message.id, msg_object)
-                                    if hasattr(frag, "messagesByDays") and hasattr(msg_object, "dateKey"):
-                                        day_arr = frag.messagesByDays.get(msg_object.dateKey)
-                                        if day_arr is None:
-                                            day_arr = ArrayList()
-                                            frag.messagesByDays.put(msg_object.dateKey, day_arr)
-                                            if hasattr(frag, "messagesByDaysSorted") and hasattr(msg_object, "dateKeyInt"):
-                                                frag.messagesByDaysSorted.put(msg_object.dateKeyInt, day_arr)
-                                        day_arr.add(0, msg_object)
                                     frag.messages.add(0, msg_object)
                                     if hasattr(frag, "chatAdapter") and frag.chatAdapter is not None:
-                                        row = getattr(frag.chatAdapter, "messagesStartRow", 0)
-                                        frag.chatAdapter.notifyItemInserted(row)
                                         frag.chatAdapter.notifyDataSetChanged(False)
                                     if hasattr(frag, "scrollToLastMessage"):
                                         frag.scrollToLastMessage(True, False)
+                                in_chat = True
                             except Exception as direct_err:
                                 self.log(f"Direct UI insert error: {direct_err}")
                         elif frag.__class__.__name__ == "ProfileActivity":
@@ -1545,24 +1687,23 @@ class LocalGiftsPlugin(BasePlugin):
                                     else:
                                         args.putLong("chat_id", int(-dialog_id))
                                     layout.presentFragment(ChatActivity(args), True)
+                                    in_chat = True
                             except Exception as e:
                                 self.log(f"Navigation to chat error: {e}")
 
-                    from java.lang import Long as JavaLong, Boolean as JavaBoolean, Integer as JavaInteger
-                    j_did = JavaLong(dialog_id)
-                    messages_controller.updateInterfaceWithMessages(dialog_id, message_objects, 0)
-                    notification_center.postNotificationName(
-                        NotificationCenter.didReceiveNewMessages,
-                        j_did,
-                        message_objects,
-                        JavaBoolean(False),
-                        JavaInteger(0)
-                    )
+                    if not in_chat:
+                        from java.lang import Long as JavaLong, Boolean as JavaBoolean, Integer as JavaInteger
+                        j_did = JavaLong(dialog_id)
+                        messages_controller.updateInterfaceWithMessages(dialog_id, message_objects, 0)
+                        notification_center.postNotificationName(
+                            NotificationCenter.didReceiveNewMessages,
+                            j_did,
+                            message_objects,
+                            JavaBoolean(False),
+                            JavaInteger(0)
+                        )
+
                     notification_center.postNotificationName(NotificationCenter.dialogsNeedReload)
-                    notification_center.postNotificationName(
-                        NotificationCenter.updateInterfaces,
-                        MessagesController.UPDATE_MASK_ALL
-                    )
 
                     if self.get_setting("show_bulletin", True):
                         self.show_gift_bulletin(account, f"Локальный подарок отправлен! (-{display_stars} ⭐)")
@@ -1587,7 +1728,6 @@ class LocalGiftsPlugin(BasePlugin):
             from org.telegram.tgnet import TLRPC
             from org.telegram.messenger import (
                 MessagesController,
-                MessagesStorage,
                 UserConfig,
                 MessageObject,
                 NotificationCenter
@@ -1601,7 +1741,6 @@ class LocalGiftsPlugin(BasePlugin):
 
             user_config = UserConfig.getInstance(account)
             messages_controller = MessagesController.getInstance(account)
-            messages_storage = MessagesStorage.getInstance(account)
             notification_center = NotificationCenter.getInstance(account)
             self_id = user_config.getClientUserId()
 
@@ -1646,15 +1785,18 @@ class LocalGiftsPlugin(BasePlugin):
                 action.flags |= (1 << 6)
                 action.from_id = messages_controller.getPeer(self_id)
 
-            if peer is not None:
-                action.flags |= (1 << 7)
-                action.peer = peer
-                action.saved_id = 0
-                try:
-                    action.to_id = peer
-                    action.flags |= (1 << 18)
-                except Exception:
-                    pass
+            if dialog_id < 0:
+                if peer is not None:
+                    action.flags |= (1 << 7)
+                    action.peer = peer
+                    action.saved_id = 0
+            else:
+                if peer is not None:
+                    try:
+                        action.to_id = peer
+                        action.flags |= (1 << 18)
+                    except Exception:
+                        pass
 
             if msg_obj is not None:
                 action.flags |= (1 << 18)
@@ -1669,7 +1811,7 @@ class LocalGiftsPlugin(BasePlugin):
             message.from_id = messages_controller.getPeer(self_id)
             message.date = current_time
             message.action = action
-            message.flags = 256  # MESSAGE_FLAG_HAS_FROM_ID
+            message.flags = 256
             message.out = True
             message.unread = False
             message.send_state = 0
@@ -1688,37 +1830,24 @@ class LocalGiftsPlugin(BasePlugin):
             msg_object.setType()
             msg_object.wasJustSent = False
 
-            messages_list = ArrayList()
-            messages_list.add(message)
-
-            messages_storage.putMessages(messages_list, False, True, False, 0, 0, 0)
-
             message_objects = ArrayList()
             message_objects.add(msg_object)
 
             def _update_ui():
                 try:
                     frag = get_last_fragment()
+                    in_chat = False
                     if frag is not None:
                         if hasattr(frag, "messages") and hasattr(frag, "messagesDict"):
                             try:
                                 if frag.messagesDict[0].indexOfKey(message.id) < 0:
                                     frag.messagesDict[0].put(message.id, msg_object)
-                                    if hasattr(frag, "messagesByDays") and hasattr(msg_object, "dateKey"):
-                                        day_arr = frag.messagesByDays.get(msg_object.dateKey)
-                                        if day_arr is None:
-                                            day_arr = ArrayList()
-                                            frag.messagesByDays.put(msg_object.dateKey, day_arr)
-                                            if hasattr(frag, "messagesByDaysSorted") and hasattr(msg_object, "dateKeyInt"):
-                                                frag.messagesByDaysSorted.put(msg_object.dateKeyInt, day_arr)
-                                        day_arr.add(0, msg_object)
                                     frag.messages.add(0, msg_object)
                                     if hasattr(frag, "chatAdapter") and frag.chatAdapter is not None:
-                                        row = getattr(frag.chatAdapter, "messagesStartRow", 0)
-                                        frag.chatAdapter.notifyItemInserted(row)
                                         frag.chatAdapter.notifyDataSetChanged(False)
                                     if hasattr(frag, "scrollToLastMessage"):
                                         frag.scrollToLastMessage(True, False)
+                                in_chat = True
                             except Exception as direct_err:
                                 self.log(f"Direct UI insert error: {direct_err}")
                         elif frag.__class__.__name__ == "ProfileActivity":
@@ -1733,24 +1862,23 @@ class LocalGiftsPlugin(BasePlugin):
                                     else:
                                         args.putLong("chat_id", int(-dialog_id))
                                     layout.presentFragment(ChatActivity(args), True)
+                                    in_chat = True
                             except Exception as e:
                                 self.log(f"Navigation to chat error: {e}")
 
-                    from java.lang import Long as JavaLong, Boolean as JavaBoolean, Integer as JavaInteger
-                    j_did = JavaLong(dialog_id)
-                    messages_controller.updateInterfaceWithMessages(dialog_id, message_objects, 0)
-                    notification_center.postNotificationName(
-                        NotificationCenter.didReceiveNewMessages,
-                        j_did,
-                        message_objects,
-                        JavaBoolean(False),
-                        JavaInteger(0)
-                    )
+                    if not in_chat:
+                        from java.lang import Long as JavaLong, Boolean as JavaBoolean, Integer as JavaInteger
+                        j_did = JavaLong(dialog_id)
+                        messages_controller.updateInterfaceWithMessages(dialog_id, message_objects, 0)
+                        notification_center.postNotificationName(
+                            NotificationCenter.didReceiveNewMessages,
+                            j_did,
+                            message_objects,
+                            JavaBoolean(False),
+                            JavaInteger(0)
+                        )
+
                     notification_center.postNotificationName(NotificationCenter.dialogsNeedReload)
-                    notification_center.postNotificationName(
-                        NotificationCenter.updateInterfaces,
-                        MessagesController.UPDATE_MASK_ALL
-                    )
 
                     if self.get_setting("show_bulletin", True):
                         self.show_gift_bulletin(account, f"Локальный NFT подарок отправлен! (-{price} ⭐)")
@@ -1775,7 +1903,6 @@ class LocalGiftsPlugin(BasePlugin):
             from org.telegram.tgnet import TLRPC
             from org.telegram.messenger import (
                 MessagesController,
-                MessagesStorage,
                 UserConfig,
                 MessageObject,
                 NotificationCenter
@@ -1789,7 +1916,6 @@ class LocalGiftsPlugin(BasePlugin):
 
             user_config = UserConfig.getInstance(account)
             messages_controller = MessagesController.getInstance(account)
-            messages_storage = MessagesStorage.getInstance(account)
             notification_center = NotificationCenter.getInstance(account)
             self_id = user_config.getClientUserId()
 
@@ -1831,7 +1957,7 @@ class LocalGiftsPlugin(BasePlugin):
             message.from_id = messages_controller.getPeer(self_id)
             message.date = current_time
             message.action = action
-            message.flags = 256  # MESSAGE_FLAG_HAS_FROM_ID
+            message.flags = 256
             message.out = True
             message.unread = False
             message.send_state = 0
@@ -1850,37 +1976,24 @@ class LocalGiftsPlugin(BasePlugin):
             msg_object.setType()
             msg_object.wasJustSent = False
 
-            messages_list = ArrayList()
-            messages_list.add(message)
-
-            messages_storage.putMessages(messages_list, False, True, False, 0, 0, 0)
-
             message_objects = ArrayList()
             message_objects.add(msg_object)
 
             def _update_ui():
                 try:
                     frag = get_last_fragment()
+                    in_chat = False
                     if frag is not None:
                         if hasattr(frag, "messages") and hasattr(frag, "messagesDict"):
                             try:
                                 if frag.messagesDict[0].indexOfKey(message.id) < 0:
                                     frag.messagesDict[0].put(message.id, msg_object)
-                                    if hasattr(frag, "messagesByDays") and hasattr(msg_object, "dateKey"):
-                                        day_arr = frag.messagesByDays.get(msg_object.dateKey)
-                                        if day_arr is None:
-                                            day_arr = ArrayList()
-                                            frag.messagesByDays.put(msg_object.dateKey, day_arr)
-                                            if hasattr(frag, "messagesByDaysSorted") and hasattr(msg_object, "dateKeyInt"):
-                                                frag.messagesByDaysSorted.put(msg_object.dateKeyInt, day_arr)
-                                        day_arr.add(0, msg_object)
                                     frag.messages.add(0, msg_object)
                                     if hasattr(frag, "chatAdapter") and frag.chatAdapter is not None:
-                                        row = getattr(frag.chatAdapter, "messagesStartRow", 0)
-                                        frag.chatAdapter.notifyItemInserted(row)
                                         frag.chatAdapter.notifyDataSetChanged(False)
                                     if hasattr(frag, "scrollToLastMessage"):
                                         frag.scrollToLastMessage(True, False)
+                                in_chat = True
                             except Exception as direct_err:
                                 self.log(f"Direct UI insert error: {direct_err}")
                         elif frag.__class__.__name__ == "ProfileActivity":
@@ -1895,24 +2008,23 @@ class LocalGiftsPlugin(BasePlugin):
                                     else:
                                         args.putLong("chat_id", int(-dialog_id))
                                     layout.presentFragment(ChatActivity(args), True)
+                                    in_chat = True
                             except Exception as e:
                                 self.log(f"Navigation to chat error: {e}")
 
-                    from java.lang import Long as JavaLong, Boolean as JavaBoolean, Integer as JavaInteger
-                    j_did = JavaLong(dialog_id)
-                    messages_controller.updateInterfaceWithMessages(dialog_id, message_objects, 0)
-                    notification_center.postNotificationName(
-                        NotificationCenter.didReceiveNewMessages,
-                        j_did,
-                        message_objects,
-                        JavaBoolean(False),
-                        JavaInteger(0)
-                    )
+                    if not in_chat:
+                        from java.lang import Long as JavaLong, Boolean as JavaBoolean, Integer as JavaInteger
+                        j_did = JavaLong(dialog_id)
+                        messages_controller.updateInterfaceWithMessages(dialog_id, message_objects, 0)
+                        notification_center.postNotificationName(
+                            NotificationCenter.didReceiveNewMessages,
+                            j_did,
+                            message_objects,
+                            JavaBoolean(False),
+                            JavaInteger(0)
+                        )
+
                     notification_center.postNotificationName(NotificationCenter.dialogsNeedReload)
-                    notification_center.postNotificationName(
-                        NotificationCenter.updateInterfaces,
-                        MessagesController.UPDATE_MASK_ALL
-                    )
 
                     if self.get_setting("show_bulletin", True):
                         self.show_gift_bulletin(account, f"Локальная подписка Premium ({months} мес.) подарена! (-{price} ⭐)")
@@ -1937,7 +2049,6 @@ class LocalGiftsPlugin(BasePlugin):
             from org.telegram.tgnet import TLRPC
             from org.telegram.messenger import (
                 MessagesController,
-                MessagesStorage,
                 UserConfig,
                 MessageObject,
                 NotificationCenter
@@ -1951,7 +2062,6 @@ class LocalGiftsPlugin(BasePlugin):
 
             user_config = UserConfig.getInstance(account)
             messages_controller = MessagesController.getInstance(account)
-            messages_storage = MessagesStorage.getInstance(account)
             notification_center = NotificationCenter.getInstance(account)
             self_id = user_config.getClientUserId()
 
@@ -1980,7 +2090,7 @@ class LocalGiftsPlugin(BasePlugin):
             message.from_id = messages_controller.getPeer(self_id)
             message.date = current_time
             message.action = action
-            message.flags = 256  # MESSAGE_FLAG_HAS_FROM_ID
+            message.flags = 256
             message.out = True
             message.unread = False
             message.send_state = 0
@@ -1999,37 +2109,24 @@ class LocalGiftsPlugin(BasePlugin):
             msg_object.setType()
             msg_object.wasJustSent = False
 
-            messages_list = ArrayList()
-            messages_list.add(message)
-
-            messages_storage.putMessages(messages_list, False, True, False, 0, 0, 0)
-
             message_objects = ArrayList()
             message_objects.add(msg_object)
 
             def _update_ui():
                 try:
                     frag = get_last_fragment()
+                    in_chat = False
                     if frag is not None:
                         if hasattr(frag, "messages") and hasattr(frag, "messagesDict"):
                             try:
                                 if frag.messagesDict[0].indexOfKey(message.id) < 0:
                                     frag.messagesDict[0].put(message.id, msg_object)
-                                    if hasattr(frag, "messagesByDays") and hasattr(msg_object, "dateKey"):
-                                        day_arr = frag.messagesByDays.get(msg_object.dateKey)
-                                        if day_arr is None:
-                                            day_arr = ArrayList()
-                                            frag.messagesByDays.put(msg_object.dateKey, day_arr)
-                                            if hasattr(frag, "messagesByDaysSorted") and hasattr(msg_object, "dateKeyInt"):
-                                                frag.messagesByDaysSorted.put(msg_object.dateKeyInt, day_arr)
-                                        day_arr.add(0, msg_object)
                                     frag.messages.add(0, msg_object)
                                     if hasattr(frag, "chatAdapter") and frag.chatAdapter is not None:
-                                        row = getattr(frag.chatAdapter, "messagesStartRow", 0)
-                                        frag.chatAdapter.notifyItemInserted(row)
                                         frag.chatAdapter.notifyDataSetChanged(False)
                                     if hasattr(frag, "scrollToLastMessage"):
                                         frag.scrollToLastMessage(True, False)
+                                in_chat = True
                             except Exception as direct_err:
                                 self.log(f"Direct UI insert error: {direct_err}")
                         elif frag.__class__.__name__ == "ProfileActivity":
@@ -2044,24 +2141,23 @@ class LocalGiftsPlugin(BasePlugin):
                                     else:
                                         args.putLong("chat_id", int(-dialog_id))
                                     layout.presentFragment(ChatActivity(args), True)
+                                    in_chat = True
                             except Exception as e:
                                 self.log(f"Navigation to chat error: {e}")
 
-                    from java.lang import Long as JavaLong, Boolean as JavaBoolean, Integer as JavaInteger
-                    j_did = JavaLong(dialog_id)
-                    messages_controller.updateInterfaceWithMessages(dialog_id, message_objects, 0)
-                    notification_center.postNotificationName(
-                        NotificationCenter.didReceiveNewMessages,
-                        j_did,
-                        message_objects,
-                        JavaBoolean(False),
-                        JavaInteger(0)
-                    )
+                    if not in_chat:
+                        from java.lang import Long as JavaLong, Boolean as JavaBoolean, Integer as JavaInteger
+                        j_did = JavaLong(dialog_id)
+                        messages_controller.updateInterfaceWithMessages(dialog_id, message_objects, 0)
+                        notification_center.postNotificationName(
+                            NotificationCenter.didReceiveNewMessages,
+                            j_did,
+                            message_objects,
+                            JavaBoolean(False),
+                            JavaInteger(0)
+                        )
+
                     notification_center.postNotificationName(NotificationCenter.dialogsNeedReload)
-                    notification_center.postNotificationName(
-                        NotificationCenter.updateInterfaces,
-                        MessagesController.UPDATE_MASK_ALL
-                    )
 
                     grams_display = amount_nanograms / 1_000_000_000.0
                     if self.get_setting("show_bulletin", True):

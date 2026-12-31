@@ -438,7 +438,7 @@ class LocalGiftsPlugin(BasePlugin):
 
         if hasattr(gift, "getResellAmount"):
             try:
-                from org.telegram.messenger import AmountUtils
+                from org.telegram.messenger.utils.tlutils import AmountUtils
                 res = gift.getResellAmount(AmountUtils.Currency.STARS)
                 if res and hasattr(res, "toTl"):
                     tl = res.toTl()
@@ -1317,7 +1317,6 @@ class LocalGiftsPlugin(BasePlugin):
                 MessagesController,
                 MessagesStorage,
                 UserConfig,
-                ConnectionsManager,
                 MessageObject,
                 NotificationCenter
             )
@@ -1328,10 +1327,14 @@ class LocalGiftsPlugin(BasePlugin):
             user_config = UserConfig.getInstance(account)
             messages_controller = MessagesController.getInstance(account)
             messages_storage = MessagesStorage.getInstance(account)
-            connections_manager = ConnectionsManager.getInstance(account)
             self_id = user_config.getClientUserId()
 
-            current_time = connections_manager.getCurrentTime()
+            try:
+                from org.telegram.tgnet import ConnectionsManager
+                current_time = ConnectionsManager.getInstance(account).getCurrentTime()
+            except Exception:
+                import time
+                current_time = int(time.time())
             peer = messages_controller.getPeer(dialog_id)
 
             message = TLRPC.TL_message()
@@ -1387,7 +1390,6 @@ class LocalGiftsPlugin(BasePlugin):
                 MessagesController,
                 MessagesStorage,
                 UserConfig,
-                ConnectionsManager,
                 MessageObject,
                 NotificationCenter
             )
@@ -1401,7 +1403,6 @@ class LocalGiftsPlugin(BasePlugin):
             user_config = UserConfig.getInstance(account)
             messages_controller = MessagesController.getInstance(account)
             messages_storage = MessagesStorage.getInstance(account)
-            connections_manager = ConnectionsManager.getInstance(account)
             notification_center = NotificationCenter.getInstance(account)
             self_id = user_config.getClientUserId()
 
@@ -1420,7 +1421,12 @@ class LocalGiftsPlugin(BasePlugin):
                 except Exception:
                     pass
 
-            current_time = connections_manager.getCurrentTime()
+            try:
+                from org.telegram.tgnet import ConnectionsManager
+                current_time = ConnectionsManager.getInstance(account).getCurrentTime()
+            except Exception:
+                import time
+                current_time = int(time.time())
             peer = messages_controller.getPeer(dialog_id)
             self_user = messages_controller.getUser(self_id)
 
@@ -1583,7 +1589,6 @@ class LocalGiftsPlugin(BasePlugin):
                 MessagesController,
                 MessagesStorage,
                 UserConfig,
-                ConnectionsManager,
                 MessageObject,
                 NotificationCenter
             )
@@ -1597,7 +1602,6 @@ class LocalGiftsPlugin(BasePlugin):
             user_config = UserConfig.getInstance(account)
             messages_controller = MessagesController.getInstance(account)
             messages_storage = MessagesStorage.getInstance(account)
-            connections_manager = ConnectionsManager.getInstance(account)
             notification_center = NotificationCenter.getInstance(account)
             self_id = user_config.getClientUserId()
 
@@ -1606,7 +1610,12 @@ class LocalGiftsPlugin(BasePlugin):
             if not hide_my_name:
                 hide_my_name = bool(self.get_setting("hide_my_name", False))
 
-            current_time = connections_manager.getCurrentTime()
+            try:
+                from org.telegram.tgnet import ConnectionsManager
+                current_time = ConnectionsManager.getInstance(account).getCurrentTime()
+            except Exception:
+                import time
+                current_time = int(time.time())
             peer = messages_controller.getPeer(dialog_id)
             self_user = messages_controller.getUser(self_id)
 
@@ -1768,7 +1777,6 @@ class LocalGiftsPlugin(BasePlugin):
                 MessagesController,
                 MessagesStorage,
                 UserConfig,
-                ConnectionsManager,
                 MessageObject,
                 NotificationCenter
             )
@@ -1782,11 +1790,15 @@ class LocalGiftsPlugin(BasePlugin):
             user_config = UserConfig.getInstance(account)
             messages_controller = MessagesController.getInstance(account)
             messages_storage = MessagesStorage.getInstance(account)
-            connections_manager = ConnectionsManager.getInstance(account)
             notification_center = NotificationCenter.getInstance(account)
             self_id = user_config.getClientUserId()
 
-            current_time = connections_manager.getCurrentTime()
+            try:
+                from org.telegram.tgnet import ConnectionsManager
+                current_time = ConnectionsManager.getInstance(account).getCurrentTime()
+            except Exception:
+                import time
+                current_time = int(time.time())
             peer = messages_controller.getPeer(dialog_id)
 
             msg_obj = None
@@ -1927,7 +1939,6 @@ class LocalGiftsPlugin(BasePlugin):
                 MessagesController,
                 MessagesStorage,
                 UserConfig,
-                ConnectionsManager,
                 MessageObject,
                 NotificationCenter
             )
@@ -1941,11 +1952,15 @@ class LocalGiftsPlugin(BasePlugin):
             user_config = UserConfig.getInstance(account)
             messages_controller = MessagesController.getInstance(account)
             messages_storage = MessagesStorage.getInstance(account)
-            connections_manager = ConnectionsManager.getInstance(account)
             notification_center = NotificationCenter.getInstance(account)
             self_id = user_config.getClientUserId()
 
-            current_time = connections_manager.getCurrentTime()
+            try:
+                from org.telegram.tgnet import ConnectionsManager
+                current_time = ConnectionsManager.getInstance(account).getCurrentTime()
+            except Exception:
+                import time
+                current_time = int(time.time())
             peer = messages_controller.getPeer(dialog_id)
 
             action = TLRPC.TL_messageActionGramTransfer()

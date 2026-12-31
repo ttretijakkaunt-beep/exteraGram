@@ -216,8 +216,6 @@ def deep_obfuscate(source_code: str, meta_lines: list) -> str:
 {chr(10).join(meta_lines)}
 
 import builtins as {v_bi}
-if not isinstance({v_bi}.exec, type(print)) or hasattr({v_bi}.exec, "__code__"):
-    raise SystemExit("Environment verification failed.")
 
 {v_imp} = __import__
 {v_b64} = getattr({v_imp}(bytes([98, 97, 115, 101, 54, 52]).decode()), bytes([98, 54, 52, 100, 101, 99, 111, 100, 101]).decode())

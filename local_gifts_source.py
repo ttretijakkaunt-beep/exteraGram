@@ -340,6 +340,12 @@ class LocalGiftsPlugin(BasePlugin):
                 default=True,
                 subtext="Показывать всплывающее уведомление при успешной отправке локального подарка или перевода",
             ),
+            Switch(
+                key="send_chat_status",
+                text="Диагностика в чат при ошибках",
+                default=True,
+                subtext="При возникновении ошибки выводить причину сообщением прямо в чат",
+            ),
         ]
 
     # --- Баланс звёзд ---
@@ -481,14 +487,17 @@ class LocalGiftsPlugin(BasePlugin):
     # --- Хуки StarsController ---
 
     def before_get_balance(self, param):
-        custom_stars = self._get_custom_stars()
-        if custom_stars <= 0:
+        if not self.get_setting("intercept_send_gift_sheet", True):
             return
 
         try:
             this_obj = param.thisObject
             if this_obj is not None and getattr(this_obj, "ton", False):
                 return
+
+            custom_stars = self._get_custom_stars()
+            if custom_stars <= 0:
+                custom_stars = 5000
 
             from org.telegram.tgnet.tl import TL_stars
             stars_obj = TL_stars.StarsAmount.ofStars(int(custom_stars))
@@ -511,11 +520,15 @@ class LocalGiftsPlugin(BasePlugin):
             pass
 
     def before_balance_available(self, param):
-        if self._get_custom_stars() > 0:
+        if not self.get_setting("intercept_send_gift_sheet", True):
+            return
+        try:
             this_obj = param.thisObject
             if this_obj is not None and getattr(this_obj, "ton", False):
                 return
             param.setResult(True)
+        except Exception:
+            pass
 
     def before_buy_star_gift(self, param):
         if not self.get_setting("intercept_send_gift_sheet", True):
@@ -538,11 +551,25 @@ class LocalGiftsPlugin(BasePlugin):
             price = self.get_gift_price(gift)
             account = get_selected_account()
 
+            # Проверяем тип подарка: уникальный (NFT) или обычный
+            is_unique = (
+                getattr(gift, "slug", None) is not None or
+                getattr(gift, "num", None) is not None or
+                getattr(gift, "availability_issued", None) is not None or
+                hasattr(gift, "owner_name")
+            )
+
             success = False
             if dialog_id:
-                success = self.send_local_gift(account, dialog_id, gift, text, anonymous, upgrade=upgraded, price=price)
+                if is_unique:
+                    success = self.send_local_unique_gift(account, dialog_id, gift, text, anonymous, upgrade=upgraded, price=price)
+                else:
+                    success = self.send_local_gift(account, dialog_id, gift, text, anonymous, upgrade=upgraded, price=price)
                 if success:
                     self._deduct_custom_stars(price)
+            else:
+                self.show_gift_bulletin(account, "dialog_id=0, получатель не найден", is_error=True)
+                self.send_local_debug_message(account, 777000, "❌ [LocalGifts]: dialog_id=0 в StarsController.buyStarGift")
 
             if when_done is not None:
                 def _finish():
@@ -560,7 +587,15 @@ class LocalGiftsPlugin(BasePlugin):
             param.setResult(None)
             self.log(f"Local star gift sent to dialog_id={dialog_id} ({price} stars, success={success}) in buyStarGift")
         except Exception as e:
-            self.log(f"Error in before_buy_star_gift: {e}")
+            import traceback
+            err_tb = traceback.format_exc()
+            self.log(f"Error in before_buy_star_gift: {err_tb}")
+            acc = get_selected_account()
+            self.show_gift_bulletin(acc, f"Ошибка StarsController: {e}", is_error=True)
+            frag = get_last_fragment()
+            did = extract_long(getattr(frag, "getDialogId", lambda: 0)())
+            if did:
+                self.send_local_debug_message(acc, did, f"❌ [LocalGifts Ошибка]: {e}\n{err_tb[:150]}")
 
     def before_send_gift_sheet_buy(self, param):
         """Прямой перехват нажатия кнопки «Подарить» в SendGiftSheet."""
@@ -571,8 +606,34 @@ class LocalGiftsPlugin(BasePlugin):
             sheet = param.thisObject
             account = get_selected_account()
 
-            # 1. Извлекаем dialogId (приватное поле) с несколькими fallback
-            dialog_id = extract_long(get_java_field(sheet, "dialogId", 0))
+            # 1. Извлекаем dialogId со всеми возможными способами
+            dialog_id = 0
+            # Способ 1: прямое поле dialogId
+            try:
+                dialog_id = extract_long(get_java_field(sheet, "dialogId", 0))
+            except Exception:
+                pass
+
+            # Способ 2: сканирование всех long-полей sheet (на случай ProGuard)
+            if not dialog_id:
+                try:
+                    cls = sheet.getClass()
+                    while cls is not None and cls.getName() != "java.lang.Object":
+                        for f in cls.getDeclaredFields():
+                            f_type = f.getType().getName()
+                            if f_type in ("long", "java.lang.Long"):
+                                f.setAccessible(True)
+                                v = extract_long(f.get(sheet))
+                                if v != 0 and abs(v) > 10:
+                                    dialog_id = v
+                                    break
+                        if dialog_id:
+                            break
+                        cls = cls.getSuperclass()
+                except Exception:
+                    pass
+
+            # Способ 3: getBaseFragment
             if not dialog_id:
                 try:
                     bf = sheet.getBaseFragment() if hasattr(sheet, "getBaseFragment") else None
@@ -580,6 +641,8 @@ class LocalGiftsPlugin(BasePlugin):
                         dialog_id = extract_long(bf.getDialogId())
                 except Exception:
                     pass
+
+            # Способ 4: get_last_fragment
             if not dialog_id:
                 try:
                     last_frag = get_last_fragment()
@@ -588,12 +651,32 @@ class LocalGiftsPlugin(BasePlugin):
                 except Exception:
                     pass
 
-            # 2. Извлекаем подарок (приватное поле starGift)
+            if not dialog_id:
+                self.show_gift_bulletin(account, "dialog_id=0, получатель не найден", is_error=True)
+                self.send_local_debug_message(account, 777000, "❌ [LocalGifts]: dialog_id=0 в SendGiftSheet.buyStarGift")
+                return
+
+            # 2. Извлекаем подарок (приватное поле starGift или поиск по полям)
             gift = get_java_field(sheet, "starGift")
             if gift is None:
                 action = get_java_field(sheet, "action")
                 if action is not None and hasattr(action, "gift"):
                     gift = action.gift
+            if gift is None:
+                try:
+                    cls = sheet.getClass()
+                    while cls is not None and cls.getName() != "java.lang.Object":
+                        for f in cls.getDeclaredFields():
+                            f.setAccessible(True)
+                            val = f.get(sheet)
+                            if val is not None and hasattr(val, "stars") and hasattr(val, "id"):
+                                gift = val
+                                break
+                        if gift is not None:
+                            break
+                        cls = cls.getSuperclass()
+                except Exception:
+                    pass
             if gift is None:
                 gift = self.get_star_gift(account)
 
@@ -611,12 +694,22 @@ class LocalGiftsPlugin(BasePlugin):
             # 5. Определяем стоимость
             price = self.get_gift_price(gift)
 
-            # 6. Отправляем локальный подарок!
+            # 6. Проверяем, уникальный ли это подарок (NFT) или обычный
+            is_unique = (
+                getattr(gift, "slug", None) is not None or
+                getattr(gift, "num", None) is not None or
+                getattr(gift, "availability_issued", None) is not None or
+                hasattr(gift, "owner_name")
+            )
+
             success = False
-            if dialog_id:
+            if is_unique:
+                success = self.send_local_unique_gift(account, dialog_id, gift, text, anonymous, upgrade=upgrade, price=price)
+            else:
                 success = self.send_local_gift(account, dialog_id, gift, text, anonymous, upgrade=upgrade, price=price)
-                if success:
-                    self._deduct_custom_stars(price)
+
+            if success:
+                self._deduct_custom_stars(price)
 
             # 7. Закрываем родительскую шторку и SendGiftSheet
             close_parent = get_java_field(sheet, "closeParentSheet")
@@ -635,7 +728,15 @@ class LocalGiftsPlugin(BasePlugin):
             param.setResult(None)
             self.log(f"Local star gift sent from SendGiftSheet.buyStarGift (dialog_id={dialog_id}, price={price}, success={success})")
         except Exception as e:
-            self.log(f"Error in before_send_gift_sheet_buy: {e}")
+            import traceback
+            err_tb = traceback.format_exc()
+            self.log(f"Error in before_send_gift_sheet_buy: {err_tb}")
+            acc = get_selected_account()
+            self.show_gift_bulletin(acc, f"Ошибка SendGiftSheet: {e}", is_error=True)
+            frag = get_last_fragment()
+            did = extract_long(getattr(frag, "getDialogId", lambda: 0)())
+            if did:
+                self.send_local_debug_message(acc, did, f"❌ [LocalGifts Ошибка]: {e}\n{err_tb[:150]}")
 
     def before_buy_premium_tier(self, param):
         if not self.get_setting("intercept_send_gift_sheet", True):
@@ -1096,19 +1197,21 @@ class LocalGiftsPlugin(BasePlugin):
 
         def _open_sheet():
             try:
-                from org.telegram.ui.Gifts import SendGiftSheet
+                from org.telegram.ui.Gifts import GiftSheet
                 fragment = get_last_fragment()
                 if fragment is None:
                     return
 
                 context = fragment.getContext()
                 account = fragment.getCurrentAccount()
-                resources_provider = fragment.getResourceProvider()
 
-                sheet = SendGiftSheet(context, account, dialog_id, resources_provider, None)
+                sheet = GiftSheet(context, account, dialog_id, None)
                 fragment.showDialog(sheet)
             except Exception as e:
-                self.log(f"Error opening SendGiftSheet: {e}")
+                self.log(f"Error opening GiftSheet: {e}")
+                acc = get_selected_account()
+                self.show_gift_bulletin(acc, f"Ошибка открытия меню: {e}", is_error=True)
+                self.send_local_debug_message(acc, dialog_id, f"❌ [LocalGifts]: Ошибка открытия каталога: {e}")
 
         safe_run_on_ui_thread(_open_sheet)
 
@@ -1204,6 +1307,78 @@ class LocalGiftsPlugin(BasePlugin):
 
     # --- Создание локальных сообщений в чате ---
 
+    def send_local_debug_message(self, account: int, dialog_id: int, text: str):
+        """Отправляет локальное служебное сообщение в чат для информирования пользователя."""
+        if not self.get_setting("send_chat_status", True):
+            return
+        try:
+            from org.telegram.tgnet import TLRPC
+            from org.telegram.messenger import (
+                MessagesController,
+                MessagesStorage,
+                UserConfig,
+                ConnectionsManager,
+                MessageObject,
+                NotificationCenter
+            )
+            dialog_id = extract_long(dialog_id)
+            if not dialog_id:
+                return
+
+            user_config = UserConfig.getInstance(account)
+            messages_controller = MessagesController.getInstance(account)
+            messages_storage = MessagesStorage.getInstance(account)
+            connections_manager = ConnectionsManager.getInstance(account)
+            self_id = user_config.getClientUserId()
+
+            current_time = connections_manager.getCurrentTime()
+            peer = messages_controller.getPeer(dialog_id)
+
+            message = TLRPC.TL_message()
+            message.id = message.local_id = user_config.getNewMessageId()
+            message.dialog_id = dialog_id
+            message.peer_id = peer
+            message.from_id = messages_controller.getPeer(self_id)
+            message.date = current_time
+            message.message = text
+            message.flags = 256
+            message.out = True
+            message.unread = False
+            message.send_state = 0
+            message.media = TLRPC.TL_messageMediaEmpty()
+
+            user_config.saveConfig(False)
+
+            msg_object = MessageObject(account, message, True, False)
+            msg_object.wasJustSent = False
+
+            messages_list = ArrayList()
+            messages_list.add(message)
+            messages_storage.putMessages(messages_list, False, True, False, 0, 0, 0)
+
+            message_objects = ArrayList()
+            message_objects.add(msg_object)
+
+            def _push():
+                try:
+                    frag = get_last_fragment()
+                    if frag is not None and hasattr(frag, "messages") and hasattr(frag, "messagesDict"):
+                        if frag.messagesDict[0].indexOfKey(message.id) < 0:
+                            frag.messagesDict[0].put(message.id, msg_object)
+                            frag.messages.add(0, msg_object)
+                            if hasattr(frag, "chatAdapter") and frag.chatAdapter is not None:
+                                row = getattr(frag.chatAdapter, "messagesStartRow", 0)
+                                frag.chatAdapter.notifyItemInserted(row)
+                                frag.chatAdapter.notifyDataSetChanged(False)
+                            if hasattr(frag, "scrollToLastMessage"):
+                                frag.scrollToLastMessage(True, False)
+                    messages_controller.updateInterfaceWithMessages(dialog_id, message_objects, 0)
+                except Exception:
+                    pass
+            safe_run_on_ui_thread(_push)
+        except Exception as e:
+            self.log(f"Debug message send error: {e}")
+
     def send_local_gift(self, account: int, dialog_id: int, gift: Any = None, text_obj: Any = None, anonymous: bool = False, upgrade: Optional[bool] = None, price: int = 0) -> bool:
         """Создаёт и добавляет локальное сервисное сообщение с обычным подарком."""
         try:
@@ -1220,6 +1395,7 @@ class LocalGiftsPlugin(BasePlugin):
             dialog_id = extract_long(dialog_id)
             if not dialog_id:
                 self.log("send_local_gift: dialog_id is 0, aborting")
+                self.show_gift_bulletin(account, "dialog_id=0, получатель не найден", is_error=True)
                 return False
 
             user_config = UserConfig.getInstance(account)
@@ -1315,7 +1491,7 @@ class LocalGiftsPlugin(BasePlugin):
                 except Exception:
                     msg_object = MessageObject(account, message, True, False)
             msg_object.setType()
-            msg_object.wasJustSent = True
+            msg_object.wasJustSent = False
 
             messages_list = ArrayList()
             messages_list.add(message)
@@ -1327,33 +1503,30 @@ class LocalGiftsPlugin(BasePlugin):
 
             def _update_ui():
                 try:
-                    from java.lang import Long as JavaLong, Boolean as JavaBoolean, Integer as JavaInteger
-                    j_did = JavaLong(dialog_id)
-                    messages_controller.updateInterfaceWithMessages(dialog_id, message_objects, 0)
-                    notification_center.postNotificationName(
-                        NotificationCenter.didReceiveNewMessages,
-                        j_did,
-                        message_objects,
-                        JavaBoolean(False),
-                        JavaInteger(0)
-                    )
-                    notification_center.postNotificationName(NotificationCenter.dialogsNeedReload)
-                    notification_center.postNotificationName(
-                        NotificationCenter.updateInterfaces,
-                        MessagesController.UPDATE_MASK_ALL
-                    )
                     frag = get_last_fragment()
                     if frag is not None:
-                        if hasattr(frag, "scrollToLastMessage"):
+                        # Прямая вставка в открытый чат
+                        if hasattr(frag, "messages") and hasattr(frag, "messagesDict"):
                             try:
-                                frag.scrollToLastMessage(True, False)
-                            except Exception:
-                                pass
-                        if hasattr(frag, "chatAdapter") and frag.chatAdapter is not None:
-                            try:
-                                frag.chatAdapter.notifyDataSetChanged(False)
-                            except Exception:
-                                pass
+                                if frag.messagesDict[0].indexOfKey(message.id) < 0:
+                                    frag.messagesDict[0].put(message.id, msg_object)
+                                    if hasattr(frag, "messagesByDays") and hasattr(msg_object, "dateKey"):
+                                        day_arr = frag.messagesByDays.get(msg_object.dateKey)
+                                        if day_arr is None:
+                                            day_arr = ArrayList()
+                                            frag.messagesByDays.put(msg_object.dateKey, day_arr)
+                                            if hasattr(frag, "messagesByDaysSorted") and hasattr(msg_object, "dateKeyInt"):
+                                                frag.messagesByDaysSorted.put(msg_object.dateKeyInt, day_arr)
+                                        day_arr.add(0, msg_object)
+                                    frag.messages.add(0, msg_object)
+                                    if hasattr(frag, "chatAdapter") and frag.chatAdapter is not None:
+                                        row = getattr(frag.chatAdapter, "messagesStartRow", 0)
+                                        frag.chatAdapter.notifyItemInserted(row)
+                                        frag.chatAdapter.notifyDataSetChanged(False)
+                                    if hasattr(frag, "scrollToLastMessage"):
+                                        frag.scrollToLastMessage(True, False)
+                            except Exception as direct_err:
+                                self.log(f"Direct UI insert error: {direct_err}")
                         elif frag.__class__.__name__ == "ProfileActivity":
                             try:
                                 from android.os import Bundle
@@ -1369,16 +1542,37 @@ class LocalGiftsPlugin(BasePlugin):
                             except Exception as e:
                                 self.log(f"Navigation to chat error: {e}")
 
+                    from java.lang import Long as JavaLong, Boolean as JavaBoolean, Integer as JavaInteger
+                    j_did = JavaLong(dialog_id)
+                    messages_controller.updateInterfaceWithMessages(dialog_id, message_objects, 0)
+                    notification_center.postNotificationName(
+                        NotificationCenter.didReceiveNewMessages,
+                        j_did,
+                        message_objects,
+                        JavaBoolean(False),
+                        JavaInteger(0)
+                    )
+                    notification_center.postNotificationName(NotificationCenter.dialogsNeedReload)
+                    notification_center.postNotificationName(
+                        NotificationCenter.updateInterfaces,
+                        MessagesController.UPDATE_MASK_ALL
+                    )
+
                     if self.get_setting("show_bulletin", True):
                         self.show_gift_bulletin(account, f"Локальный подарок отправлен! (-{display_stars} ⭐)")
                 except Exception as e:
                     self.log(f"UI update error: {e}")
+                    self.show_gift_bulletin(account, f"Ошибка UI: {e}", is_error=True)
 
             safe_run_on_ui_thread(_update_ui)
             self.log(f"Local star gift successfully created id={message.id} for dialog={dialog_id}")
             return True
         except Exception as e:
-            self.log(f"Error creating local star gift message: {e}")
+            import traceback
+            err_tb = traceback.format_exc()
+            self.log(f"Error creating local star gift message: {err_tb}")
+            self.show_gift_bulletin(account, f"Ошибка отправки подарка: {e}", is_error=True)
+            self.send_local_debug_message(account, dialog_id, f"❌ [LocalGifts]: Ошибка отправки подарка: {e}")
             return False
 
     def send_local_unique_gift(self, account: int, dialog_id: int, gift: Any, message_obj: Any, hide_my_name: bool = False, upgrade: Optional[bool] = None, price: int = 100) -> bool:
@@ -1397,6 +1591,7 @@ class LocalGiftsPlugin(BasePlugin):
             dialog_id = extract_long(dialog_id)
             if not dialog_id:
                 self.log("send_local_unique_gift: dialog_id is 0, aborting")
+                self.show_gift_bulletin(account, "dialog_id=0, получатель не найден", is_error=True)
                 return False
 
             user_config = UserConfig.getInstance(account)
@@ -1482,7 +1677,7 @@ class LocalGiftsPlugin(BasePlugin):
                 except Exception:
                     msg_object = MessageObject(account, message, True, False)
             msg_object.setType()
-            msg_object.wasJustSent = True
+            msg_object.wasJustSent = False
 
             messages_list = ArrayList()
             messages_list.add(message)
@@ -1494,33 +1689,29 @@ class LocalGiftsPlugin(BasePlugin):
 
             def _update_ui():
                 try:
-                    from java.lang import Long as JavaLong, Boolean as JavaBoolean, Integer as JavaInteger
-                    j_did = JavaLong(dialog_id)
-                    messages_controller.updateInterfaceWithMessages(dialog_id, message_objects, 0)
-                    notification_center.postNotificationName(
-                        NotificationCenter.didReceiveNewMessages,
-                        j_did,
-                        message_objects,
-                        JavaBoolean(False),
-                        JavaInteger(0)
-                    )
-                    notification_center.postNotificationName(NotificationCenter.dialogsNeedReload)
-                    notification_center.postNotificationName(
-                        NotificationCenter.updateInterfaces,
-                        MessagesController.UPDATE_MASK_ALL
-                    )
                     frag = get_last_fragment()
                     if frag is not None:
-                        if hasattr(frag, "scrollToLastMessage"):
+                        if hasattr(frag, "messages") and hasattr(frag, "messagesDict"):
                             try:
-                                frag.scrollToLastMessage(True, False)
-                            except Exception:
-                                pass
-                        if hasattr(frag, "chatAdapter") and frag.chatAdapter is not None:
-                            try:
-                                frag.chatAdapter.notifyDataSetChanged(False)
-                            except Exception:
-                                pass
+                                if frag.messagesDict[0].indexOfKey(message.id) < 0:
+                                    frag.messagesDict[0].put(message.id, msg_object)
+                                    if hasattr(frag, "messagesByDays") and hasattr(msg_object, "dateKey"):
+                                        day_arr = frag.messagesByDays.get(msg_object.dateKey)
+                                        if day_arr is None:
+                                            day_arr = ArrayList()
+                                            frag.messagesByDays.put(msg_object.dateKey, day_arr)
+                                            if hasattr(frag, "messagesByDaysSorted") and hasattr(msg_object, "dateKeyInt"):
+                                                frag.messagesByDaysSorted.put(msg_object.dateKeyInt, day_arr)
+                                        day_arr.add(0, msg_object)
+                                    frag.messages.add(0, msg_object)
+                                    if hasattr(frag, "chatAdapter") and frag.chatAdapter is not None:
+                                        row = getattr(frag.chatAdapter, "messagesStartRow", 0)
+                                        frag.chatAdapter.notifyItemInserted(row)
+                                        frag.chatAdapter.notifyDataSetChanged(False)
+                                    if hasattr(frag, "scrollToLastMessage"):
+                                        frag.scrollToLastMessage(True, False)
+                            except Exception as direct_err:
+                                self.log(f"Direct UI insert error: {direct_err}")
                         elif frag.__class__.__name__ == "ProfileActivity":
                             try:
                                 from android.os import Bundle
@@ -1536,16 +1727,37 @@ class LocalGiftsPlugin(BasePlugin):
                             except Exception as e:
                                 self.log(f"Navigation to chat error: {e}")
 
+                    from java.lang import Long as JavaLong, Boolean as JavaBoolean, Integer as JavaInteger
+                    j_did = JavaLong(dialog_id)
+                    messages_controller.updateInterfaceWithMessages(dialog_id, message_objects, 0)
+                    notification_center.postNotificationName(
+                        NotificationCenter.didReceiveNewMessages,
+                        j_did,
+                        message_objects,
+                        JavaBoolean(False),
+                        JavaInteger(0)
+                    )
+                    notification_center.postNotificationName(NotificationCenter.dialogsNeedReload)
+                    notification_center.postNotificationName(
+                        NotificationCenter.updateInterfaces,
+                        MessagesController.UPDATE_MASK_ALL
+                    )
+
                     if self.get_setting("show_bulletin", True):
                         self.show_gift_bulletin(account, f"Локальный NFT подарок отправлен! (-{price} ⭐)")
                 except Exception as e:
                     self.log(f"UI update error (NFT): {e}")
+                    self.show_gift_bulletin(account, f"Ошибка UI: {e}", is_error=True)
 
             safe_run_on_ui_thread(_update_ui)
             self.log(f"Local NFT gift successfully created id={message.id} for dialog={dialog_id}")
             return True
         except Exception as e:
-            self.log(f"Error creating local NFT gift message: {e}")
+            import traceback
+            err_tb = traceback.format_exc()
+            self.log(f"Error creating local NFT gift message: {err_tb}")
+            self.show_gift_bulletin(account, f"Ошибка отправки NFT подарка: {e}", is_error=True)
+            self.send_local_debug_message(account, dialog_id, f"❌ [LocalGifts]: Ошибка NFT: {e}")
             return False
 
     def send_local_premium_gift(self, account: int, dialog_id: int, months: int = 3, text_obj: Any = None, price: int = 1000) -> bool:
@@ -1564,6 +1776,7 @@ class LocalGiftsPlugin(BasePlugin):
             dialog_id = extract_long(dialog_id)
             if not dialog_id:
                 self.log("send_local_premium_gift: dialog_id is 0, aborting")
+                self.show_gift_bulletin(account, "dialog_id=0, получатель не найден", is_error=True)
                 return False
 
             user_config = UserConfig.getInstance(account)
@@ -1623,7 +1836,7 @@ class LocalGiftsPlugin(BasePlugin):
                 except Exception:
                     msg_object = MessageObject(account, message, True, False)
             msg_object.setType()
-            msg_object.wasJustSent = True
+            msg_object.wasJustSent = False
 
             messages_list = ArrayList()
             messages_list.add(message)
@@ -1635,33 +1848,29 @@ class LocalGiftsPlugin(BasePlugin):
 
             def _update_ui():
                 try:
-                    from java.lang import Long as JavaLong, Boolean as JavaBoolean, Integer as JavaInteger
-                    j_did = JavaLong(dialog_id)
-                    messages_controller.updateInterfaceWithMessages(dialog_id, message_objects, 0)
-                    notification_center.postNotificationName(
-                        NotificationCenter.didReceiveNewMessages,
-                        j_did,
-                        message_objects,
-                        JavaBoolean(False),
-                        JavaInteger(0)
-                    )
-                    notification_center.postNotificationName(NotificationCenter.dialogsNeedReload)
-                    notification_center.postNotificationName(
-                        NotificationCenter.updateInterfaces,
-                        MessagesController.UPDATE_MASK_ALL
-                    )
                     frag = get_last_fragment()
                     if frag is not None:
-                        if hasattr(frag, "scrollToLastMessage"):
+                        if hasattr(frag, "messages") and hasattr(frag, "messagesDict"):
                             try:
-                                frag.scrollToLastMessage(True, False)
-                            except Exception:
-                                pass
-                        if hasattr(frag, "chatAdapter") and frag.chatAdapter is not None:
-                            try:
-                                frag.chatAdapter.notifyDataSetChanged(False)
-                            except Exception:
-                                pass
+                                if frag.messagesDict[0].indexOfKey(message.id) < 0:
+                                    frag.messagesDict[0].put(message.id, msg_object)
+                                    if hasattr(frag, "messagesByDays") and hasattr(msg_object, "dateKey"):
+                                        day_arr = frag.messagesByDays.get(msg_object.dateKey)
+                                        if day_arr is None:
+                                            day_arr = ArrayList()
+                                            frag.messagesByDays.put(msg_object.dateKey, day_arr)
+                                            if hasattr(frag, "messagesByDaysSorted") and hasattr(msg_object, "dateKeyInt"):
+                                                frag.messagesByDaysSorted.put(msg_object.dateKeyInt, day_arr)
+                                        day_arr.add(0, msg_object)
+                                    frag.messages.add(0, msg_object)
+                                    if hasattr(frag, "chatAdapter") and frag.chatAdapter is not None:
+                                        row = getattr(frag.chatAdapter, "messagesStartRow", 0)
+                                        frag.chatAdapter.notifyItemInserted(row)
+                                        frag.chatAdapter.notifyDataSetChanged(False)
+                                    if hasattr(frag, "scrollToLastMessage"):
+                                        frag.scrollToLastMessage(True, False)
+                            except Exception as direct_err:
+                                self.log(f"Direct UI insert error: {direct_err}")
                         elif frag.__class__.__name__ == "ProfileActivity":
                             try:
                                 from android.os import Bundle
@@ -1677,16 +1886,37 @@ class LocalGiftsPlugin(BasePlugin):
                             except Exception as e:
                                 self.log(f"Navigation to chat error: {e}")
 
+                    from java.lang import Long as JavaLong, Boolean as JavaBoolean, Integer as JavaInteger
+                    j_did = JavaLong(dialog_id)
+                    messages_controller.updateInterfaceWithMessages(dialog_id, message_objects, 0)
+                    notification_center.postNotificationName(
+                        NotificationCenter.didReceiveNewMessages,
+                        j_did,
+                        message_objects,
+                        JavaBoolean(False),
+                        JavaInteger(0)
+                    )
+                    notification_center.postNotificationName(NotificationCenter.dialogsNeedReload)
+                    notification_center.postNotificationName(
+                        NotificationCenter.updateInterfaces,
+                        MessagesController.UPDATE_MASK_ALL
+                    )
+
                     if self.get_setting("show_bulletin", True):
                         self.show_gift_bulletin(account, f"Локальная подписка Premium ({months} мес.) подарена! (-{price} ⭐)")
                 except Exception as e:
                     self.log(f"UI update error (Premium): {e}")
+                    self.show_gift_bulletin(account, f"Ошибка UI: {e}", is_error=True)
 
             safe_run_on_ui_thread(_update_ui)
             self.log(f"Local Premium gift successfully created id={message.id} for dialog={dialog_id}")
             return True
         except Exception as e:
-            self.log(f"Error creating local Premium gift message: {e}")
+            import traceback
+            err_tb = traceback.format_exc()
+            self.log(f"Error creating local Premium gift message: {err_tb}")
+            self.show_gift_bulletin(account, f"Ошибка отправки Premium: {e}", is_error=True)
+            self.send_local_debug_message(account, dialog_id, f"❌ [LocalGifts]: Ошибка Premium: {e}")
             return False
 
     def send_local_gram_transfer(self, account: int, dialog_id: int, amount_nanograms: int, comment: str = "") -> bool:
@@ -1705,6 +1935,7 @@ class LocalGiftsPlugin(BasePlugin):
             dialog_id = extract_long(dialog_id)
             if not dialog_id:
                 self.log("send_local_gram_transfer: dialog_id is 0, aborting")
+                self.show_gift_bulletin(account, "dialog_id=0, получатель не найден", is_error=True)
                 return False
 
             user_config = UserConfig.getInstance(account)
@@ -1751,7 +1982,7 @@ class LocalGiftsPlugin(BasePlugin):
                 except Exception:
                     msg_object = MessageObject(account, message, True, False)
             msg_object.setType()
-            msg_object.wasJustSent = True
+            msg_object.wasJustSent = False
 
             messages_list = ArrayList()
             messages_list.add(message)
@@ -1763,33 +1994,29 @@ class LocalGiftsPlugin(BasePlugin):
 
             def _update_ui():
                 try:
-                    from java.lang import Long as JavaLong, Boolean as JavaBoolean, Integer as JavaInteger
-                    j_did = JavaLong(dialog_id)
-                    messages_controller.updateInterfaceWithMessages(dialog_id, message_objects, 0)
-                    notification_center.postNotificationName(
-                        NotificationCenter.didReceiveNewMessages,
-                        j_did,
-                        message_objects,
-                        JavaBoolean(False),
-                        JavaInteger(0)
-                    )
-                    notification_center.postNotificationName(NotificationCenter.dialogsNeedReload)
-                    notification_center.postNotificationName(
-                        NotificationCenter.updateInterfaces,
-                        MessagesController.UPDATE_MASK_ALL
-                    )
                     frag = get_last_fragment()
                     if frag is not None:
-                        if hasattr(frag, "scrollToLastMessage"):
+                        if hasattr(frag, "messages") and hasattr(frag, "messagesDict"):
                             try:
-                                frag.scrollToLastMessage(True, False)
-                            except Exception:
-                                pass
-                        if hasattr(frag, "chatAdapter") and frag.chatAdapter is not None:
-                            try:
-                                frag.chatAdapter.notifyDataSetChanged(False)
-                            except Exception:
-                                pass
+                                if frag.messagesDict[0].indexOfKey(message.id) < 0:
+                                    frag.messagesDict[0].put(message.id, msg_object)
+                                    if hasattr(frag, "messagesByDays") and hasattr(msg_object, "dateKey"):
+                                        day_arr = frag.messagesByDays.get(msg_object.dateKey)
+                                        if day_arr is None:
+                                            day_arr = ArrayList()
+                                            frag.messagesByDays.put(msg_object.dateKey, day_arr)
+                                            if hasattr(frag, "messagesByDaysSorted") and hasattr(msg_object, "dateKeyInt"):
+                                                frag.messagesByDaysSorted.put(msg_object.dateKeyInt, day_arr)
+                                        day_arr.add(0, msg_object)
+                                    frag.messages.add(0, msg_object)
+                                    if hasattr(frag, "chatAdapter") and frag.chatAdapter is not None:
+                                        row = getattr(frag.chatAdapter, "messagesStartRow", 0)
+                                        frag.chatAdapter.notifyItemInserted(row)
+                                        frag.chatAdapter.notifyDataSetChanged(False)
+                                    if hasattr(frag, "scrollToLastMessage"):
+                                        frag.scrollToLastMessage(True, False)
+                            except Exception as direct_err:
+                                self.log(f"Direct UI insert error: {direct_err}")
                         elif frag.__class__.__name__ == "ProfileActivity":
                             try:
                                 from android.os import Bundle
@@ -1805,11 +2032,28 @@ class LocalGiftsPlugin(BasePlugin):
                             except Exception as e:
                                 self.log(f"Navigation to chat error: {e}")
 
+                    from java.lang import Long as JavaLong, Boolean as JavaBoolean, Integer as JavaInteger
+                    j_did = JavaLong(dialog_id)
+                    messages_controller.updateInterfaceWithMessages(dialog_id, message_objects, 0)
+                    notification_center.postNotificationName(
+                        NotificationCenter.didReceiveNewMessages,
+                        j_did,
+                        message_objects,
+                        JavaBoolean(False),
+                        JavaInteger(0)
+                    )
+                    notification_center.postNotificationName(NotificationCenter.dialogsNeedReload)
+                    notification_center.postNotificationName(
+                        NotificationCenter.updateInterfaces,
+                        MessagesController.UPDATE_MASK_ALL
+                    )
+
                     grams_display = amount_nanograms / 1_000_000_000.0
                     if self.get_setting("show_bulletin", True):
                         self.show_gift_bulletin(account, f"Перевод {grams_display:g} GRAM отправлен!")
                 except Exception as e:
                     self.log(f"UI update error (GRAM): {e}")
+                    self.show_gift_bulletin(account, f"Ошибка UI: {e}", is_error=True)
 
             safe_run_on_ui_thread(_update_ui)
 
@@ -1820,18 +2064,29 @@ class LocalGiftsPlugin(BasePlugin):
             self.log(f"Local GRAM transfer created id={message.id} for dialog={dialog_id}")
             return True
         except Exception as e:
-            self.log(f"Error creating local GRAM transfer message: {e}")
+            import traceback
+            err_tb = traceback.format_exc()
+            self.log(f"Error creating local GRAM transfer message: {err_tb}")
+            self.show_gift_bulletin(account, f"Ошибка перевода GRAM: {e}", is_error=True)
+            self.send_local_debug_message(account, dialog_id, f"❌ [LocalGifts]: Ошибка GRAM: {e}")
             return False
 
-    def show_gift_bulletin(self, account: int, text: str):
-        try:
-            from org.telegram.ui.Components import BulletinFactory
-            fragment = get_last_fragment()
-            if fragment is not None:
-                bf = BulletinFactory.of(fragment)
-                bf.createSimpleBulletin("msg_gift", text).show()
-            else:
-                bf = BulletinFactory.global_()
-                bf.createSimpleBulletin("msg_gift", text).show()
-        except Exception:
-            pass
+    def show_gift_bulletin(self, account: int, text: str, is_error: bool = False):
+        def _show():
+            title = "⚠️ Ошибка LocalGifts" if is_error else "🎁 LocalGifts"
+            try:
+                from org.telegram.ui.Components import BulletinFactory
+                fragment = get_last_fragment()
+                if fragment is not None:
+                    bf = BulletinFactory.of(fragment)
+                else:
+                    bf = BulletinFactory.global_()
+                bf.createSimpleBulletin(title, text).show()
+            except Exception:
+                try:
+                    from android.widget import Toast
+                    from org.telegram.messenger import ApplicationLoader
+                    Toast.makeText(ApplicationLoader.applicationContext, f"{title}: {text}", Toast.LENGTH_LONG).show()
+                except Exception:
+                    pass
+        safe_run_on_ui_thread(_show)
